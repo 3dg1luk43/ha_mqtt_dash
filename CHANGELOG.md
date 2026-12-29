@@ -9,8 +9,9 @@ All notable changes to iPad MQTT Dashboard (integration, editor and the iPad app
 Casting from the YouTube app works again, panels speak announcements, and battery care stops flickering the screen.
 
 ### iOS App
-- **Announcements:** the panel plays what HA's Speaker sends, one after another. A sleeping panel wakes for them and locks again a few seconds after the last one, unless someone touched it, Keep awake is on, a timer runs or a video plays. The screen doesn't lock mid-announcement; a playing video (also a cast) pauses and continues afterwards; timers keep running.
+- **Announcements:** the panel plays what HA's Speaker sends, one after another. A sleeping panel wakes for them and locks again a few seconds after the last one, unless someone touched it, Keep awake is on, a timer runs, a video or camera shows, or a notification came with them. The screen doesn't lock mid-announcement; a playing video (also a cast) pauses and continues afterwards; timers keep running.
 - HA's sleep request (after a battery check) no longer locks a panel that plays a video or an announcement.
+- First launch: the broker host is empty (with a hint) instead of a sample address.
 
 ### Home Assistant Integration
 - **Speaker media player per panel, a text-to-speech target** (`tts.speak` with `media_player.<panel>_speaker`; also short sounds from the media library or a URL). HA fetches the audio itself and serves it from the video server, so the panel never needs to reach HA's own port; Ogg, FLAC and WebM are converted to MP3. Delivered like video: re-sent and the panel woken (over MQTT, then by its charger plug) until it has it. Needs the 0.6.2 app. See [Announcements](docs/announcements.md).
