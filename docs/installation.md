@@ -82,6 +82,8 @@ Each panel is a device in Home Assistant with these entities:
 | Battery care | Switch (config) | Charger control on/off (see below) |
 | Charge start level / Charge stop level | Number (config) | Charge window (%) |
 | Battery care status | Sensor (diagnostic) | `charging` / `resting` / `checking` / `away` / `disabled` / `no_charger` …, with the reason |
+| Video | Media player | Plays a YouTube link or a video URL on the panel ([Video](video.md)) |
+| Speaker | Media player | Text-to-speech and short sounds; wakes a sleeping panel ([Announcements](announcements.md)) |
 | *(panel name)* | Notify | `notify.send_message` shows a popup on the panel |
 
 Keep awake, brightness, screensaver and orientation live only in Home Assistant (not in the layout): changes reach the panel at once and are re-applied when it reconnects.

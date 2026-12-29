@@ -67,7 +67,7 @@ Full schema reference: [Profiles and widgets](docs/profiles_and_widgets.md)
 ## Integration highlights
 
 - **Panels register themselves** — setup asks nothing; a panel appears as a device when the app first connects.
-- **Per-panel entities** — battery, charging, online, last contact, keep awake, brightness, screensaver, orientation, reload, wake screen, check battery and battery care. Panel settings live only in HA and reach the panel at once.
+- **Per-panel entities** — battery, charging, online, last contact, keep awake, brightness, screensaver, orientation, reload, wake screen, check battery, battery care, and Video and Speaker media players. Panel settings live only in HA and reach the panel at once.
 - **Notifications** — a notify entity per panel (`notify.send_message`).
 - **State mirroring** — the entities your layouts use are mirrored to retained MQTT topics automatically. No separate MQTT Statestream setup.
 - **Diagnostics** — Download diagnostics shows what each panel receives, with secrets removed.
