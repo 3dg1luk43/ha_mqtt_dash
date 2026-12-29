@@ -4,6 +4,11 @@ All notable changes to iPad MQTT Dashboard (integration, editor and the iPad app
 
 ---
 
+## 0.6.2 - Unreleased
+
+### Home Assistant Integration
+- **Fixed: battery care flicking the screen on and off and letting the panel run flat.** It now detects a battery that falls while the panel says it is charging (screen drawing more than the charger gives) and re-plugs it like one that isn't charging. It no longer re-plugs right after switching the charger on, and doesn't power-cycle the plug for a reading before the battery can have reached a level (it did every 30 min from 0 %).
+
 ## 0.6.1 - 2026-11-01
 
 Actions reach their target: taps wait for the connection, and video, casting and notifications wait for the panel.

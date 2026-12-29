@@ -12,7 +12,11 @@ Getting a reading, cheapest first:
    down) is it woken by power: connecting the charger turns the iPad's screen
    on, the app reconnects and reports, and then it is told to go back to sleep
    (quietly; the kiosk tweak mutes the chime while the panel is locked).
-   Charger wakes are rate limited.
+   Charger wakes are rate limited, and skipped until the battery can have
+   reached the level that would change the plug.
+
+A charger that is on while the panel isn't charging (it says so, or the
+battery falls) is re-plugged, at most hourly.
 
 A check leaves the charger as it found it unless a level says otherwise.
 Optional presence entities pause battery care (no checks, no switching) while
@@ -53,6 +57,12 @@ WAKE_EVERY_RESTING = 2 * 3600   # …and while resting (drain with the screen of
 POWER_GAP = 60
 REPLUG_EVERY = 3600             # charger on but the panel not charging: re-plug at most this often…
 REPLUG_TRIES = 3                # …and give up (warning stays) after this many that didn't help
+CHARGE_SETTLE = 5 * 60          # after the charger comes on, give the panel this long before judging it
+FALLING_DROP = 10               # charger on, battery this many % below its high since then: not keeping up
+# Fastest the battery moves either way, in % per hour (iPad 1: ~20 %/h charging
+# with the screen off, ~18 %/h draining at full brightness). A charger wake
+# before the battery can have reached the stop (or start) level tells nothing.
+FASTEST_CHANGE = 30
 STALE_AFTER = 4 * 3600          # no reading for this long → fail-safe charging
 STARTUP_GRACE = 10 * 60         # after HA start, wait this long before waking / fail-safe
 MIN_GAP = 10                    # start must be at least this many % below stop
@@ -102,6 +112,8 @@ class BatteryCare:
         self._replugging: set = set()                    # panels whose charger is being re-plugged
         self._last_replug: Dict[str, float] = {}
         self._replug_tries: Dict[str, int] = {}          # re-plugs since the panel last charged
+        self._charger_since: Dict[str, float] = {}       # charger on since (monotonic)
+        self._charge_high: Dict[str, int] = {}           # highest reading since the charger settled
         self._status: Dict[str, Dict[str, Any]] = {}
         self._unsub = None
 
@@ -249,6 +261,7 @@ class BatteryCare:
                 await self._switch(charger, False)
                 await asyncio.sleep(POWER_GAP)
             await self._switch(charger, True)
+            self._powered_on(device_id)
         except Exception:
             _LOGGER.warning("battery care: could not switch %s", charger, exc_info=True)
         pend = self._pending.get(device_id)
@@ -267,16 +280,34 @@ class BatteryCare:
             await self._switch(charger, False)
             await asyncio.sleep(POWER_GAP)
             await self._switch(charger, True)
+            self._powered_on(device_id)
         except Exception:
             _LOGGER.warning("battery care: could not switch %s", charger, exc_info=True)
         finally:
             self._replugging.discard(device_id)
         await self.async_evaluate(device_id)
 
+    def _powered_on(self, device_id: str) -> None:
+        """The charger has just been (re)connected: judge the panel afresh once it settles."""
+        self._charger_since[device_id] = time.monotonic()
+        self._charge_high.pop(device_id, None)
+
     def _wake_allowed(self, device_id: str, charging: Optional[bool]) -> bool:
+        now = time.monotonic()
         every = WAKE_EVERY_CHARGING if charging else WAKE_EVERY_RESTING
         last = self._last_wake.get(device_id)
-        return last is None or time.monotonic() - last >= every
+        if last is not None and now - last < every:
+            return False
+        # A wake power-cycles the plug and lights the screen; it is only worth it
+        # once the battery may have reached the level that would change the plug.
+        battery = (self.bridge._telemetry or {}).get(device_id, {}).get("battery")
+        seen = self._last_report.get(device_id)
+        if isinstance(battery, (int, float)) and seen is not None:
+            cfg = self.settings(device_id)
+            gap = (cfg["stop"] - battery) if charging else (battery - cfg["start"])
+            if now - seen < gap * 3600 / FASTEST_CHANGE:
+                return False
+        return True
 
     # ── control loop ───────────────────────────────────────────────────────
     def _device_ids(self):
@@ -367,8 +398,6 @@ class BatteryCare:
         restore = self._restore.pop(device_id, None)
 
         want: Optional[bool] = None
-        if tel.get("charging"):
-            self._replug_tries.pop(device_id, None)
         if device_id in self._replugging:
             status["reason"] = "re-plugging the charger: the panel wasn't charging"
         elif pend.get("kind") == "wake":
@@ -396,27 +425,47 @@ class BatteryCare:
             try:
                 await self.hass.services.async_call("homeassistant", service, {"entity_id": cfg["charger"]}, blocking=False)
                 charger_on = want
+                if want:
+                    self._powered_on(device_id)
             except Exception:
                 _LOGGER.warning("battery care: could not %s %s", service, cfg["charger"], exc_info=True)
+        if not charger_on:
+            self._charger_since.pop(device_id, None)
+            self._charge_high.pop(device_id, None)
+        elif device_id not in self._charger_since:   # switched on by someone else, or found on at start
+            self._powered_on(device_id)
         if pend.get("kind") == "wake":
             status["state"] = "checking"
         elif charger_on is None:
             status["state"] = "charger_unavailable"
         else:
             status["state"] = "charging" if charger_on else "resting"
-        # A charger that is on while the panel says it isn't charging usually
-        # means a loose cable or a too-weak power brick.
-        if charger_on and tel.get("charging") is False and not stale and not pend and device_id not in self._replugging:
-            tries = self._replug_tries.get(device_id, 0)
-            if tries >= REPLUG_TRIES:
-                status["warning"] = ("charger is on but the panel reports not charging, also after re-plugging it: "
-                                     "check the cable, or use a 10 W adapter (the iPad 1 needs 2 A)")
-            else:
-                status["warning"] = "charger is on but the panel reports not charging"
-                last_replug = self._last_replug.get(device_id)
-                if (battery is not None and battery < cfg["stop"] and not in_grace
-                        and (last_replug is None or now - last_replug >= REPLUG_EVERY)):
-                    self.hass.async_create_task(self._replug(device_id, cfg["charger"]))
+        # A charger that is on while the panel isn't charging (it says so, or the
+        # battery keeps falling) usually means a loose cable, a too-weak power
+        # brick, or an iPad that took the charger for a 500 mA port: re-plug it.
+        settled = now - self._charger_since.get(device_id, now) >= CHARGE_SETTLE
+        if (charger_on and settled and battery is not None and not stale and not pend
+                and device_id not in self._replugging):
+            high = self._charge_high.get(device_id)
+            if high is not None and battery > high:
+                self._replug_tries.pop(device_id, None)   # gaining: the charger works
+            high = self._charge_high[device_id] = battery if high is None else max(high, battery)
+            problem = None
+            if tel.get("charging") is False:
+                problem = "the panel reports not charging"
+            elif high - battery >= FALLING_DROP:
+                problem = f"the battery fell from {high}% to {battery}%"
+            if problem:
+                tries = self._replug_tries.get(device_id, 0)
+                if tries >= REPLUG_TRIES:
+                    status["warning"] = (f"charger is on but {problem}, also after re-plugging it: check the cable, "
+                                         "or use a 10 W adapter (the iPad 1 needs 2 A with the screen on)")
+                else:
+                    status["warning"] = f"charger is on but {problem}"
+                    last_replug = self._last_replug.get(device_id)
+                    if (battery < cfg["stop"] and not in_grace
+                            and (last_replug is None or now - last_replug >= REPLUG_EVERY)):
+                        self.hass.async_create_task(self._replug(device_id, cfg["charger"]))
         self._publish_status(device_id, status)
 
     def _publish_status(self, device_id: str, status: Dict[str, Any]) -> None:
