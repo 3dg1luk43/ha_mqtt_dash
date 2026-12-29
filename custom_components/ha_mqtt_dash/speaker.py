@@ -25,7 +25,7 @@ _LOGGER = logging.getLogger(__name__)
 
 SIGNAL_AUDIO_UPDATED = "ha_mqtt_dash_audio_updated"
 MAX_BYTES = 8 * 1024 * 1024   # an announcement or a sound, not an album (held in memory)
-KEEP_S = 600                  # a clip is served this long at most
+KEEP_S = 600                  # a clip is served (and counted as playing / waiting) this long at most
 PLAY_TIMEOUT = 60             # the panel has the request but doesn't say it plays: give up
 
 # What the iPad plays (AVAudioPlayer, iOS 5): extension -> content type
@@ -151,7 +151,13 @@ class PanelAudio:
         await self.bridge.async_send_device_request(device_id, "play_audio", {"url": url, "id": clip_id, "title": clip["title"]})
         from .delivery import TTL
         self.hass.loop.call_later(TTL["play_audio"] + PLAY_TIMEOUT, self._check_started, device_id, clip_id)
+        self.hass.loop.call_later(KEEP_S, self._expire, device_id, clip_id)
         return clip_id
+
+    def _expire(self, device_id: str, clip_id: str) -> None:
+        """Whatever the panel did or didn't report (a lost "ended"): the clip is over."""
+        if (self.clips.get(device_id) or {}).pop(clip_id, None) is not None:
+            self._changed(device_id)
 
     async def async_stop(self, device_id: str) -> None:
         had = self.clips.pop(device_id, None)

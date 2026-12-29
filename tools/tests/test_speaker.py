@@ -149,6 +149,10 @@ def test_stop_and_undelivered(monkeypatch):
         assert h.audio.state("kitchen")["error"] is None
         h.audio._check_started("kitchen", clip)          # acknowledged but never played
         assert "didn't play" in h.audio.state("kitchen")["error"]
+        clip = await h.audio.async_play("kitchen", TTS_ID)
+        await h.report("kitchen", id=clip, state="playing")
+        h.audio._expire("kitchen", clip)                 # its "ended" never came: over after KEEP_S anyway
+        assert h.audio.state("kitchen")["state"] is None
         await h.audio.async_play("kitchen", TTS_ID)
         await h.audio.async_stop("kitchen")
         assert h.sent[-1] == ("kitchen", "stop_audio", {}) and h.audio.state("kitchen")["state"] is None
