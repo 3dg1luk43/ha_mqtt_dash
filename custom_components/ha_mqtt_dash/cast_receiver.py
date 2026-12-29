@@ -20,6 +20,7 @@ import codecs
 import json
 import logging
 import random
+import re
 import secrets
 import socket
 import time
@@ -37,7 +38,10 @@ from yarl import URL
 _LOGGER = logging.getLogger(__name__)
 
 LOUNGE = "https://www.youtube.com/api/lounge"
-URL_SCREEN_ID = f"{LOUNGE}/pairing/generate_screen_id"
+# Since mid-December 2026 YouTube only binds a screen that proves it owns its id:
+# generate_screen_id hands out a secret with the id (JSON) when asked to, and
+# every bind and pairing request carries it.
+URL_SCREEN_ID = f"{LOUNGE}/pairing/generate_screen_id?enable_screen_id_secret_generation=true"
 URL_LOUNGE_TOKEN = f"{LOUNGE}/pairing/get_lounge_token_batch"
 URL_REGISTER_PAIRING = f"{LOUNGE}/pairing/register_pairing_code"
 URL_BIND = f"{LOUNGE}/bc/bind"
@@ -50,10 +54,56 @@ _TIMEOUT = aiohttp.ClientTimeout(total=20)
 # The long-poll stays open for minutes; a silent one is reopened
 _POLL_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=120)
 _TOKEN_REFRESH_S = 1123200  # 13 days, when YouTube doesn't say
+# Home Assistant shows a repair issue once linking has failed this many times in
+# a row over at least this long (a short network outage doesn't raise one)
+TROUBLE_AFTER = 3
+TROUBLE_AFTER_S = 300
 
 
 class LoungeError(Exception):
     pass
+
+
+class ScreenRejected(LoungeError):
+    """YouTube has no lounge token for the screen: it doesn't know it (any more)."""
+
+
+# Query parameters that must not reach the log (the bind URL carries them)
+_SECRET_PARAMS = re.compile(r"((?:loungeIdToken|screenIdSecret|SID|gsessionid)=)[^&\s'\"]+", re.I)
+
+
+def safe_error(err: BaseException) -> str:
+    """An error as the log may show it: an HTTP error without its URL, and no tokens."""
+    if isinstance(err, aiohttp.ClientResponseError):
+        text = f"HTTP {err.status}" + (f" {err.message}" if err.message else "")
+    else:
+        text = str(err) or type(err).__name__
+    return _SECRET_PARAMS.sub(r"\1…", text)
+
+
+def _rejected(err: BaseException) -> bool:
+    """YouTube refused the screen itself, as opposed to a network problem, a
+    server error, a rate limit (429) or an answer we didn't understand."""
+    if isinstance(err, aiohttp.ClientResponseError):
+        return err.status in (401, 403, 404)
+    return isinstance(err, ScreenRejected)
+
+
+def parse_screen(body: str) -> Tuple[str, str]:
+    """generate_screen_id's answer: {"screenId": …, "screenIdSecret": …}. The old
+    answer, a plain id, has no secret and YouTube no longer binds it."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise LoungeError("YouTube sent a screen id without a secret")
+    sid, secret = data.get("screenId"), data.get("screenIdSecret")
+    if not (isinstance(sid, str) and isinstance(secret, str) and sid.strip() and secret.strip()):
+        raise LoungeError("no screen id and secret in YouTube's answer")
+    if len(sid) > 200 or len(secret) > 500:
+        raise LoungeError("unexpected screen id")
+    return sid.strip(), secret.strip()
 
 
 # ── Lounge messages ─────────────────────────────────────────────────────────
@@ -148,6 +198,8 @@ class BindParams:
         self.id, self.name, self.app, self.theme = device_id, screen_name, app, theme
         self.device_info = json.dumps({**_DEVICE_INFO, "brand": brand, "model": model}, separators=(",", ":"))
         self.lounge_token: Optional[str] = None
+        self.screen_id: Optional[str] = None
+        self.screen_secret: Optional[str] = None
         self.reset()
 
     def reset(self) -> None:
@@ -166,7 +218,7 @@ class BindParams:
 
     def query(self, kind: str, aid: Optional[int] = None) -> Dict[str, Any]:
         """kind: "init" (new session), "send" or "rpc" (the long-poll)."""
-        need = {"loungeIdToken": self.lounge_token}
+        need = {"loungeIdToken": self.lounge_token, "screenId": self.screen_id, "screenIdSecret": self.screen_secret}
         if kind in ("send", "rpc"):
             need.update(SID=self.sid, gsessionid=self.gsessionid)
         missing = [k for k, v in need.items() if not v]
@@ -175,7 +227,8 @@ class BindParams:
         q: Dict[str, Any] = {
             "device": "LOUNGE_SCREEN", "id": self.id, "obfuscatedGaiaId": "", "name": self.name, "app": self.app,
             "theme": self.theme, "capabilities": "dsp,mic,dpa,ntb", "cst": "m", "mdxVersion": 2,
-            "loungeIdToken": self.lounge_token, "VER": 8, "v": 2, "zx": secrets.token_hex(6), "t": 1,
+            "loungeIdToken": self.lounge_token, "screenId": self.screen_id, "screenIdSecret": self.screen_secret,
+            "enforce_screen_id_secret_validation": "true", "VER": 8, "v": 2, "zx": secrets.token_hex(6), "t": 1,
         }
         if kind == "init":
             q.update(deviceInfo=self.device_info, RID=self.rid, CVER=1)
@@ -192,23 +245,41 @@ class BindParams:
 
 
 def bind_url(query: Dict[str, Any]) -> URL:
+    """Every value percent-encoded, "+", "/" and "=" too (the secret is base64):
+    urlencode hands quote safe=""."""
     return URL(f"{URL_BIND}?{urlencode(query, quote_via=quote)}", encoded=True)
 
 
 # ── Lounge session ──────────────────────────────────────────────────────────
 
 class LoungeSession:
-    """A screen's link to YouTube: screen id → lounge token → bind session, then
-    the long-poll, renewed on expiry. Incoming messages go to
-    ``on_messages(messages, initial)``; ``on_ids()`` fires once the ids are known."""
+    """A screen's link to YouTube: screen id + secret → lounge token → bind
+    session, then the long-poll, renewed on expiry. Incoming messages go to
+    ``on_messages(messages, initial)``; ``on_ids()`` fires once a bind with the
+    ids worked (store them); ``on_trouble(error)`` once linking has failed
+    ``TROUBLE_AFTER`` times in a row over ``TROUBLE_AFTER_S`` (again when the
+    error changes), ``on_trouble(None)`` once the long-poll is open again."""
 
     def __init__(self, params: BindParams, *, http: Optional[aiohttp.ClientSession] = None,
-                 screen_id: Optional[str] = None, on_messages: Optional[Callable] = None,
-                 on_ids: Optional[Callable[[], None]] = None) -> None:
-        self.params, self.http, self.screen_id = params, http, screen_id
-        self._stored_id = bool(screen_id)
+                 screen_id: Optional[str] = None, screen_secret: Optional[str] = None,
+                 on_messages: Optional[Callable] = None, on_ids: Optional[Callable[[], None]] = None,
+                 on_trouble: Optional[Callable[[Optional[str]], None]] = None) -> None:
+        self.params, self.http = params, http
+        self.screen_id: Optional[str] = None
+        self.screen_secret: Optional[str] = None
+        if screen_id and screen_secret:
+            self._set_screen(screen_id, screen_secret)
+        elif screen_id:   # paired before YouTube wanted a secret: the phone sees a new screen once
+            _LOGGER.info("youtube cast (%s): stored screen id has no secret, pairing anew", params.name)
+        # A screen that worked (stored, or bound here): if YouTube rejects it, make a new one once
+        self._proven = bool(self.screen_id)
         self.on_messages = on_messages
         self.on_ids = on_ids
+        self.on_trouble = on_trouble
+        self.failures = 0                   # failed sessions in a row
+        self._failing_since: Optional[float] = None   # monotonic time of the first of them
+        self._trouble: Optional[str] = None  # the error on_trouble last reported
+        self._last_error: Optional[str] = None   # logged at WARNING already
         self.ready = False
         self.ofs = 0
         self.refresh_at = 0.0
@@ -228,48 +299,59 @@ class LoungeSession:
         if self._own_http and self.http:
             await self.http.close()
 
-    async def _new_screen_id(self) -> str:
+    def _set_screen(self, screen_id: str, secret: str) -> None:
+        self.screen_id, self.screen_secret = screen_id, secret
+        self.params.screen_id, self.params.screen_secret = screen_id, secret
+
+    async def _new_screen(self) -> None:
         async with self._session().get(URL_SCREEN_ID, timeout=_TIMEOUT) as r:
             r.raise_for_status()
-            sid = (await r.text()).strip()
-        if not sid or len(sid) > 200:
-            raise LoungeError("no screen id")
-        return sid
+            body = (await r.text()).strip()
+        self._set_screen(*parse_screen(body))
+        self._proven = False
 
     async def _lounge_token(self) -> Dict[str, Any]:
         async with self._session().post(URL_LOUNGE_TOKEN, data={"screen_ids": self.screen_id}, timeout=_TIMEOUT) as r:
             r.raise_for_status()
             screens = (await r.json(content_type=None) or {}).get("screens") or []
         if not screens or not screens[0].get("loungeToken"):
-            raise LoungeError("no lounge token")
+            raise ScreenRejected("no lounge token")
         return screens[0]
 
     async def begin(self) -> None:
         self.ready, self._restart, self.ofs = False, False, 0
         self.params.reset()
         if not self.screen_id:
-            self.screen_id, self._stored_id = await self._new_screen_id(), False
+            await self._new_screen()
         try:
-            token = await self._lounge_token()
-        except (aiohttp.ClientError, LoungeError):
-            if not self._stored_id:
+            msgs = await self._bind()
+        except (aiohttp.ClientError, LoungeError) as err:
+            if not (self._proven and _rejected(err)):
                 raise
-            _LOGGER.info("youtube cast (%s): stored screen id rejected, pairing anew", self.params.name)
-            self.screen_id, self._stored_id = await self._new_screen_id(), False
-            token = await self._lounge_token()
-        self.params.lounge_token = token["loungeToken"]
-        self.refresh_at = time.monotonic() + (_num(token.get("refreshIntervalInMillis")) / 1000 or _TOKEN_REFRESH_S)
+            # A new screen once; if YouTube refuses that one too, run() backs off
+            _LOGGER.info("youtube cast (%s): screen id rejected (%s), pairing anew", self.params.name, safe_error(err))
+            await self._new_screen()
+            self.params.reset()
+            msgs = await self._bind()
+        self._proven = True
+        self.ready = True
         if self.on_ids:
             self.on_ids()
+        if self.on_messages:
+            await self.on_messages([m for m in msgs if m.name == "loungeStatus"], True)
+
+    async def _bind(self) -> List[Message]:
+        """Lounge token for the screen, then a new bind session."""
+        token = await self._lounge_token()
+        self.params.lounge_token = token["loungeToken"]
+        self.refresh_at = time.monotonic() + (_num(token.get("refreshIntervalInMillis")) / 1000 or _TOKEN_REFRESH_S)
         async with self._session().post(bind_url(self.params.query("init")), data={"count": "0"}, timeout=_TIMEOUT) as r:
             r.raise_for_status()
             msgs = parse_messages(await r.read())
         for m in msgs:
             self.params.update(m)
         self.params.query("rpc")   # raises without SID / gsessionid
-        self.ready = True
-        if self.on_messages:
-            await self.on_messages([m for m in msgs if m.name == "loungeStatus"], True)
+        return msgs
 
     async def run(self) -> None:
         """Keep the session up: (re)start it, follow the long-poll, back off on errors."""
@@ -278,30 +360,65 @@ class LoungeSession:
             started = time.monotonic()
             try:
                 await self.begin()
-                await self._listen()
+                await self._listen()   # linked (_bound) once the long-poll opens
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # network, YouTube API changes
-                _LOGGER.warning("youtube cast (%s): lounge session failed (%s), retrying in %ss",
-                                self.params.name, err or type(err).__name__, delay)
+                self._failed(err, delay, time.monotonic() - started > 60)
             else:
                 if time.monotonic() - started > 60:   # renewed after a normal run
+                    self._last_error = None
                     delay = 5
                     continue
             self.ready = False
             await asyncio.sleep(delay)
             delay = min(delay * 2, 300)
 
+    def _bound(self) -> None:
+        self.failures, self._failing_since = 0, None
+        if self._trouble is not None:
+            self._trouble = None
+            self._last_error = None   # a relapse is news again
+            _LOGGER.info("youtube cast (%s): linked to YouTube again", self.params.name)
+            self._call_trouble(None)
+
+    def _failed(self, err: BaseException, delay: int, ran_long: bool) -> None:
+        """Log a failure once (the same error again only at debug level) and
+        report it once linking has failed TROUBLE_AFTER times over TROUBLE_AFTER_S."""
+        text = safe_error(err)
+        if ran_long:   # the session worked for a while: a failure is news again
+            self._last_error = None
+        level = logging.DEBUG if text == self._last_error else logging.WARNING
+        _LOGGER.log(level, "youtube cast (%s): lounge session failed (%s), retrying in %ss", self.params.name, text, delay)
+        self._last_error = text
+        now = time.monotonic()
+        if self._failing_since is None:
+            self._failing_since = now
+        self.failures += 1
+        if self.failures >= TROUBLE_AFTER and now - self._failing_since >= TROUBLE_AFTER_S and text != self._trouble:
+            self._trouble = text
+            self._call_trouble(text)
+
+    def _call_trouble(self, error: Optional[str]) -> None:
+        if self.on_trouble:
+            try:
+                self.on_trouble(error)
+            except Exception:
+                _LOGGER.exception("youtube cast (%s): reporting the link state failed", self.params.name)
+
     async def _listen(self) -> None:
-        failures = 0
+        failures, opened = 0, False
         while not self._restart and time.monotonic() < self.refresh_at:
             try:
                 async with self._session().get(bind_url(self.params.query("rpc")), timeout=_POLL_TIMEOUT) as r:
                     if r.status in (400, 404, 410):   # unknown / expired SID
+                        if not opened:   # refused right after the bind: not linked at all
+                            raise LoungeError(f"long-poll refused (HTTP {r.status})")
                         _LOGGER.debug("youtube cast (%s): session ended (HTTP %s)", self.params.name, r.status)
                         return
                     r.raise_for_status()
-                    self._poll, failures = r, 0
+                    self._poll, failures, opened = r, 0, True
+                    self._bound()
                     reader = ChunkReader()
                     async for data in r.content.iter_any():
                         msgs = [m for m in reader.feed(data) if m.name != "noop"]
@@ -315,7 +432,7 @@ class LoungeSession:
                     return
                 failures += 1
                 if failures > 3:
-                    raise LoungeError(f"long-poll failed: {err or type(err).__name__}") from err
+                    raise LoungeError(f"long-poll failed: {safe_error(err)}") from err
                 await asyncio.sleep(failures)
             finally:
                 self._poll = None
@@ -345,7 +462,7 @@ class LoungeSession:
                 async with self._session().post(url, data=form, timeout=_TIMEOUT) as r:
                     status = r.status
             except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-                _LOGGER.debug("youtube cast (%s): send failed: %s", self.params.name, err)
+                _LOGGER.debug("youtube cast (%s): send failed: %s", self.params.name, safe_error(err))
                 return False
         if status < 300:
             return True
@@ -358,7 +475,9 @@ class LoungeSession:
         if not self.screen_id:
             raise LoungeError("no screen id yet")
         data = {"access_type": "permanent", "app": self.params.app, "pairing_code": code,
-                "screen_id": self.screen_id, "screen_name": self.params.name, "device_id": self.params.id}
+                "screen_id": self.screen_id, "screen_name": self.params.name, "device_id": self.params.id,
+                "screenId": self.screen_id, "screenIdSecret": self.screen_secret or "",
+                "enforce_screen_id_secret_validation": "true"}
         async with self._session().post(URL_REGISTER_PAIRING, data=data, timeout=_TIMEOUT) as r:
             r.raise_for_status()
 
@@ -375,14 +494,16 @@ class YouTubeReceiver:
     brand, model = "Apple", "iPad"
 
     def __init__(self, name: str, player, *, base_url: str, uuid_: Optional[str] = None,
-                 screen_id: Optional[str] = None, device_id: Optional[str] = None,
-                 http: Optional[aiohttp.ClientSession] = None,
-                 on_ids: Optional[Callable[[Dict[str, str]], None]] = None) -> None:
+                 screen_id: Optional[str] = None, screen_secret: Optional[str] = None,
+                 device_id: Optional[str] = None, http: Optional[aiohttp.ClientSession] = None,
+                 on_ids: Optional[Callable[[Dict[str, str]], None]] = None,
+                 on_trouble: Optional[Callable[[Optional[str]], None]] = None) -> None:
         self.name, self.player, self.base_url = name, player, base_url.rstrip("/")
         self.uuid = uuid_ or str(uuid.uuid4())
         self.params = BindParams(device_id or str(uuid.uuid4()), f"YouTube on {name}", brand=self.brand, model=self.model)
-        self.lounge = LoungeSession(self.params, http=http, screen_id=screen_id, on_messages=self._incoming,
-                                    on_ids=(lambda: on_ids(self.ids())) if on_ids else None)
+        self.lounge = LoungeSession(self.params, http=http, screen_id=screen_id, screen_secret=screen_secret,
+                                    on_messages=self._incoming, on_ids=(lambda: on_ids(self.ids())) if on_ids else None,
+                                    on_trouble=on_trouble)
         self.list_id: Optional[str] = None
         self.video_ids: List[str] = []
         self.current: Optional[Dict[str, Any]] = None   # {"id", "index", ["ctt", "params"]}
@@ -403,7 +524,8 @@ class YouTubeReceiver:
         return f"{self.base_url}/ssdp/device-desc.xml"
 
     def ids(self) -> Dict[str, str]:
-        return {"uuid": self.uuid, "screen_id": self.lounge.screen_id or "", "device_id": self.params.id}
+        return {"uuid": self.uuid, "screen_id": self.lounge.screen_id or "",
+                "screen_id_secret": self.lounge.screen_secret or "", "device_id": self.params.id}
 
     def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -813,7 +935,7 @@ class YouTubeReceiver:
             try:
                 await self.lounge.register_pairing_code(code)
             except Exception as err:
-                _LOGGER.warning("youtube cast (%s): pairing failed: %s", self.name, err)
+                _LOGGER.warning("youtube cast (%s): pairing failed: %s", self.name, safe_error(err))
                 return web.Response(status=503)
             _LOGGER.debug("youtube cast (%s): sender paired over DIAL", self.name)
         return web.Response(status=200, headers={"Location": f"{self.base_url}/apps/YouTube/run"})
@@ -1082,6 +1204,7 @@ class PanelCast:
             wanted = set(self._panels()) if self.enabled else set()
             for did in set(self.receivers) - wanted:
                 r = self.receivers.pop(did)
+                self._trouble(did, None)
                 if self.ssdp:
                     self.ssdp.announce([SsdpTarget(r.uuid, r.location)], alive=False)
                 await r.stop()
@@ -1108,8 +1231,10 @@ class PanelCast:
                 r = YouTubeReceiver(friendly_name(did), PanelPlayer(self.bridge.video, did),
                                     base_url=f"http://{ip}:{self.bridge.video.port}/dial/{did}",
                                     uuid_=st.get("uuid"), screen_id=st.get("screen_id") or None,
+                                    screen_secret=st.get("screen_id_secret") or None,
                                     device_id=st.get("device_id"), http=http,
-                                    on_ids=lambda ids, did=did: self._save(did, ids))
+                                    on_ids=lambda ids, did=did: self._save(did, ids),
+                                    on_trouble=lambda error, did=did: self._trouble(did, error))
                 self.receivers[did] = r
                 r.start()
                 _LOGGER.info("youtube cast: %s listed as \"%s\" (%s)", did, r.name, r.location)
@@ -1127,8 +1252,9 @@ class PanelCast:
         if self.ssdp:
             await self.ssdp.stop()
             self.ssdp = None
-        for r in list(self.receivers.values()):
+        for did, r in list(self.receivers.items()):
             await r.stop()
+            self._trouble(did, None)
         self.receivers.clear()
         server = getattr(self.bridge.video, "server", None)
         if server:
@@ -1136,6 +1262,18 @@ class PanelCast:
 
     def _targets(self) -> List[SsdpTarget]:
         return [SsdpTarget(r.uuid, r.location) for r in self.receivers.values()]
+
+    def _trouble(self, device_id: str, error: Optional[str]) -> None:
+        """A repair issue while a panel's receiver can't link to YouTube."""
+        from homeassistant.helpers import issue_registry as ir  # type: ignore
+        from .const import DOMAIN
+        issue_id = f"youtube_cast_{device_id}"
+        if error is None:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        ir.async_create_issue(self.hass, DOMAIN, issue_id, is_fixable=False, is_persistent=False,
+                              severity=ir.IssueSeverity.WARNING, translation_key="youtube_cast_failed",
+                              translation_placeholders={"panel": friendly_name(device_id), "error": error})
 
     def _save(self, device_id: str, ids: Dict[str, str]) -> None:
         helper = self.bridge._storage_helper

@@ -31,6 +31,7 @@ from .media_relay import MediaRelay, art_topic, frame_topic
 from .battery_care import BatteryCare
 from .video_relay import PanelVideo
 from .cast_receiver import PanelCast
+from .speaker import PanelAudio
 from .delivery import PanelOutbox
 from collections import OrderedDict
 
@@ -88,6 +89,8 @@ def _valid_device_id(v: Any) -> bool:
 
 # Panel settings owned by HA entities and published on mqttdash/dev/<id>/settings
 SETTINGS_KEYS = ("brightness", "keep_awake", "orientation", "screensaver_timeout")
+# Requests that must arrive (delivery.py): re-sent and the panel woken until it acknowledges
+_DELIVERED = ("play_video", "stop_video", "video_control", "play_audio", "stop_audio")
 
 
 def placeholder_profile(device_id: str) -> Dict[str, Any]:
@@ -338,6 +341,7 @@ class MqttBridge:
         self._relay = MediaRelay(hass)
         self.video = PanelVideo(hass, self)
         self.cast = PanelCast(hass, self)
+        self.audio = PanelAudio(hass, self)
         self.battery = BatteryCare(hass, self)
         # Requests that must reach the panel (video, notifications): kept until acknowledged
         self.outbox = PanelOutbox(self._outbox_publish, self._outbox_wake, self._outbox_expired)
@@ -431,6 +435,7 @@ class MqttBridge:
         self._unsubs.append(async_track_time_interval(self.hass, self._outbox_tick, timedelta(seconds=2)))
         await self._relay.async_setup()
         await self.video.async_setup()
+        await self.audio.async_setup()
         await self.battery.async_setup()
         # Periodic freshness heartbeat so clients can detect a stuck backend and
         # auto-reset their connection (every HEARTBEAT_INTERVAL seconds).
@@ -577,6 +582,7 @@ class MqttBridge:
             _LOGGER.debug("youtube cast unload failed", exc_info=True)
         try:
             await self._relay.async_unload()
+            await self.audio.async_unload()
             await self.video.async_unload()
         except Exception:
             _LOGGER.debug("relay unload failed", exc_info=True)
@@ -2062,6 +2068,8 @@ class MqttBridge:
     def _outbox_expired(self, device_id: str, payload: Dict[str, Any]) -> None:
         if payload.get("action") == "play_video":
             self.video.note_undelivered(device_id)
+        elif payload.get("action") == "play_audio":
+            self.audio.note_undelivered(device_id, payload.get("id"))
 
     async def _outbox_tick(self, _now=None) -> None:
         await self.outbox.tick()
@@ -2097,12 +2105,13 @@ class MqttBridge:
 
     async def async_send_device_request(self, device_id: str, action: str, extra: Optional[Dict[str, Any]] = None) -> None:
         """Non-retained request to a panel: "wake" (screen on), "report" (battery
-        without waking), "sleep" (lock after a check), "play_video" / "stop_video" / "video_control"."""
-        if not _valid_device_id(device_id) or action not in ("wake", "report", "sleep", "play_video", "stop_video", "video_control"):
+        without waking), "sleep" (lock after a check), "play_video" / "stop_video" / "video_control",
+        "play_audio" / "stop_audio" (the speaker)."""
+        if not _valid_device_id(device_id) or action not in ("wake", "report", "sleep", *_DELIVERED):
             return
         payload = {"action": action, **(extra or {})}
         topic = f"{FIXED_DEVICE_BASE}/{device_id}/request"
-        if action in ("play_video", "stop_video", "video_control"):
+        if action in _DELIVERED:
             # Must arrive: re-sent and the panel woken until it acknowledges
             await self.outbox.send(device_id, topic, payload, action)
             return

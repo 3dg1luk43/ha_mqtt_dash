@@ -82,6 +82,8 @@ Each panel is a device in Home Assistant with these entities:
 | Battery care | Switch (config) | Charger control on/off (see below) |
 | Charge start level / Charge stop level | Number (config) | Charge window (%) |
 | Battery care status | Sensor (diagnostic) | `charging` / `resting` / `checking` / `away` / `disabled` / `no_charger` …, with the reason |
+| Video | Media player | Plays a YouTube link or a video URL on the panel ([Video](video.md)) |
+| Speaker | Media player | Text-to-speech and short sounds; wakes a sleeping panel ([Announcements](announcements.md)) |
 | *(panel name)* | Notify | `notify.send_message` shows a popup on the panel |
 
 Keep awake, brightness, screensaver and orientation live only in Home Assistant (not in the layout): changes reach the panel at once and are re-applied when it reconnects.
@@ -92,9 +94,9 @@ While the screen is off, iOS suspends the app. With **Reachable asleep** on (app
 
 **Battery care** stops an old iPad from sitting at 100 % on the charger. Put the charger on a smart plug, then open the integration options → **Battery care** and pick the plug, the start level (default 35 %) and the stop level (default 80 %). HA switches the plug on at/below the start level and off at/above the stop level.
 
-A reading is wanted every 5 min while charging (15 min otherwise). A reachable panel (`online`, or `sleeping` over the background link) is asked over MQTT and the screen stays off. Only a panel that doesn't answer is woken by power: HA switches the charger on (or off and on), which lights the iPad's screen; the app reports and is told to lock again (it ignores that while someone is using it, keep-awake is on or a timer runs), and the plug goes back to how it was. With the kiosk tweak installed the lock clicks and the charging chime are muted while the panel is locked. Charger wakes happen at most every 30 min while charging and every 2 h otherwise. A panel that doesn't answer a charger wake, or hasn't reported for 4 h, keeps the charger **on** as a fail-safe.
+A reading is wanted every 5 min while charging (15 min otherwise). A reachable panel (`online`, or `sleeping` over the background link) is asked over MQTT and the screen stays off. Only a panel that doesn't answer is woken by power: HA switches the charger on (or off and on), which lights the iPad's screen; the app reports and is told to lock again (it ignores that while someone is using it, keep-awake is on or a timer runs), and the plug goes back to how it was. With the kiosk tweak installed the lock clicks and the charging chime are muted while the panel is locked. Charger wakes happen at most every 30 min while charging and every 2 h otherwise, and not before the battery can have reached the stop (or start) level since the last reading. A panel that doesn't answer a charger wake, or hasn't reported for 4 h, keeps the charger **on** as a fail-safe.
 
-Use a charger that can power an iPad: the iPad 1 needs a 10 W (2 A) adapter; a weaker USB port charges it slowly, or not at all while the screen is on. If the plug is on but the iPad reports not charging (it may show "Charging is not supported with this accessory"), HA turns the plug off for a minute and on again, at most hourly; after three tries that don't help, the status sensor warns to check the cable or the adapter.
+Use a charger that can power an iPad: the iPad 1 needs a 10 W (2 A) adapter; a weaker USB port charges it slowly, or not at all while the screen is on. If the plug has been on for 5 min but the iPad reports not charging (it may show "Charging is not supported with this accessory"), or says it is charging while the battery falls 10 % (the screen draws more than the charger gives), HA turns the plug off for a minute and on again, at most hourly; after three tries that don't help, the status sensor warns to check the cable or the adapter.
 
 Optionally pick people (or device trackers): battery care then only works while one of them is home. Otherwise it pauses (status `away`): no checks, no wakes, the plug is left as it is.
 

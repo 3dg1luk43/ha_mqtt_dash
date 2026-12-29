@@ -42,12 +42,13 @@ def test_malformed_chunk_is_skipped():
 
 def test_bind_params_query_strings():
     p = cr.BindParams("dev-1", "YouTube on Kitchen iPad")
+    p.lounge_token = "TOKEN"
     try:
         p.query("init")
-        raise AssertionError("query without a lounge token")
+        raise AssertionError("query without a screen id secret")
     except cr.LoungeError:
         pass
-    p.lounge_token = "TOKEN"
+    p.screen_id, p.screen_secret = "S" * 64, "Ab+c/d=="
     rid = p.rid
     q = p.query("init")
     assert q["device"] == "LOUNGE_SCREEN" and q["id"] == "dev-1" and q["theme"] == "cl" and q["RID"] == rid
@@ -66,9 +67,317 @@ def test_bind_params_query_strings():
     assert url.startswith(cr.URL_BIND + "?") and "name=YouTube%20on%20Kitchen%20iPad" in url
 
 
+def test_every_bind_request_proves_the_screen():
+    p = cr.BindParams("dev-1", "YouTube on Kitchen iPad")
+    p.lounge_token, p.screen_id, p.screen_secret = "TOKEN", "S" * 64, "Ab+c/d=="
+    for m in cr.parse_messages(INIT_BODY):
+        p.update(m)
+    for kind in ("init", "send", "rpc"):
+        q = p.query(kind)
+        assert (q["screenId"], q["screenIdSecret"], q["enforce_screen_id_secret_validation"]) == ("S" * 64, "Ab+c/d==", "true")
+        url = cr.bind_url(q)
+        # "+" left as is would arrive as a space: YouTube answers 403 as if there were no secret
+        assert "screenIdSecret=Ab%2Bc%2Fd%3D%3D&" in url.raw_query_string and url.query["screenIdSecret"] == "Ab+c/d=="
+
+
+def test_generate_screen_id_answer():
+    body = '{"screenId": "%s", "screenIdSecret": "Ci0+/w=="}' % ("a" * 64)
+    assert cr.parse_screen(body) == ("a" * 64, "Ci0+/w==")
+    for bad in ("lrtn9mauhikap04esj3oqnutj4", '"lrtn9mauhikap04esj3oqnutj4"', '{"screenId": "abc"}',
+                '{"screenId": "abc", "screenIdSecret": ""}', "<html>error</html>", ""):
+        try:
+            cr.parse_screen(bad)
+            raise AssertionError(bad)
+        except cr.LoungeError:
+            pass
+
+
+def test_errors_for_the_log_carry_no_tokens():
+    import aiohttp
+    from unittest.mock import MagicMock
+    info = MagicMock(real_url=cr.URL(f"{cr.URL_BIND}?device=LOUNGE_SCREEN&loungeIdToken=AGdO5p_secret&screenIdSecret=Ci0%2B"))
+    err = aiohttp.ClientResponseError(info, (), status=403, message="Invalid or missing screen id secret.")
+    assert "AGdO5p_secret" in str(err)          # aiohttp puts the whole URL in the text
+    assert cr.safe_error(err) == "HTTP 403 Invalid or missing screen id secret."
+    assert cr.safe_error(cr.LoungeError("x?loungeIdToken=abc&screenIdSecret=def&SID=1")) == \
+        "x?loungeIdToken=…&screenIdSecret=…&SID=…"
+    assert cr.safe_error(TimeoutError()) == "TimeoutError"
+
+
+# ── lounge session against a fake YouTube ──
+
+class FakeYouTube:
+    """generate_screen_id / get_lounge_token_batch / bind, on a local port."""
+
+    def __init__(self):
+        self.screens = {}            # screen id -> secret YouTube issued
+        self.generated = 0
+        self.refuse = set()          # screen ids whose bind gets 403
+        self.refuse_all = False
+        self.bind_status = None      # status every bind init gets instead (429, 503…)
+        self.init_body = INIT_BODY
+        self.poll_status = 200       # the long-poll's answer
+        self.release = asyncio.Event()   # ends an open long-poll
+        self.binds = []              # query of every bind init
+
+    async def start(self, monkeypatch):
+        from aiohttp import web
+        app = web.Application()
+        app.router.add_get("/pairing/generate_screen_id", self._generate)
+        app.router.add_post("/pairing/get_lounge_token_batch", self._token)
+        app.router.add_post("/bc/bind", self._bind)
+        app.router.add_get("/bc/bind", self._poll)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        port = _free_port()
+        await web.TCPSite(self.runner, "127.0.0.1", port).start()
+        base = f"http://127.0.0.1:{port}"
+        monkeypatch.setattr(cr, "URL_SCREEN_ID", f"{base}/pairing/generate_screen_id?enable_screen_id_secret_generation=true")
+        monkeypatch.setattr(cr, "URL_LOUNGE_TOKEN", f"{base}/pairing/get_lounge_token_batch")
+        monkeypatch.setattr(cr, "URL_BIND", f"{base}/bc/bind")
+
+    async def _generate(self, request):
+        from aiohttp import web
+        if request.query.get("enable_screen_id_secret_generation") != "true":
+            return web.Response(text="lrtn9mauhikap04esj3oqnutj4")
+        self.generated += 1
+        sid, secret = f"screen{self.generated}" + "x" * 50, f"se+cr/et{self.generated}=="
+        self.screens[sid] = secret
+        return web.json_response({"screenId": sid, "screenIdSecret": secret})
+
+    async def _token(self, request):
+        from aiohttp import web
+        sid = (await request.post()).get("screen_ids")
+        return web.json_response({"screens": [{"screenId": sid, "loungeToken": f"LT-{sid}-tok", "refreshIntervalInMillis": 1209600000}]})
+
+    async def _bind(self, request):
+        from aiohttp import web
+        q = request.query
+        self.binds.append(dict(q))
+        if self.bind_status:
+            return web.Response(status=self.bind_status)
+        if self.refuse_all or q.get("screenId") in self.refuse or self.screens.get(q.get("screenId")) != q.get("screenIdSecret") \
+                or q.get("enforce_screen_id_secret_validation") != "true":
+            return web.Response(status=403, reason="Invalid or missing screen id secret.")
+        return web.Response(body=self.init_body)
+
+    async def _poll(self, request):
+        from aiohttp import web
+        if self.poll_status != 200:
+            return web.Response(status=self.poll_status)
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        await resp.write(b'16\n[[4,["noop"]]\n]\n')
+        try:
+            await asyncio.wait_for(self.release.wait(), 5)
+        except asyncio.TimeoutError:
+            pass
+        return resp
+
+
+def _session(**kw):
+    saved = []
+    lounge = cr.LoungeSession(cr.BindParams("dev-1", "YouTube on Kitchen iPad"), **kw)
+    lounge.on_ids = lambda: saved.append((lounge.screen_id, lounge.screen_secret))
+    return lounge, saved
+
+
+def test_a_new_screen_binds_with_its_secret(monkeypatch):
+    async def run():
+        yt = FakeYouTube()
+        await yt.start(monkeypatch)
+        lounge, saved = _session()
+        await lounge.begin()
+        assert lounge.ready and yt.generated == 1 and saved == [(lounge.screen_id, yt.screens[lounge.screen_id])]
+        assert yt.binds[-1]["screenIdSecret"] == "se+cr/et1=="       # arrived intact ("+" encoded)
+        assert (lounge.params.sid, lounge.params.gsessionid) == ("135730815279298", "GS-abc")
+        await lounge.close()
+        await yt.runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_stored_screen_is_reused_or_replaced(monkeypatch):
+    async def run():
+        yt = FakeYouTube()
+        await yt.start(monkeypatch)
+        yt.screens["kept" * 16] = "kept+secret="
+        lounge, saved = _session(screen_id="kept" * 16, screen_secret="kept+secret=")   # stored with its secret: reused
+        await lounge.begin()
+        assert yt.generated == 0 and saved == [("kept" * 16, "kept+secret=")]
+        await lounge.close()
+        lounge, saved = _session(screen_id="old26charscreenidxxxxxxxxx")   # stored before secrets: replaced
+        assert lounge.screen_id is None
+        await lounge.begin()
+        assert yt.generated == 1 and saved[0][0].startswith("screen1")
+        await lounge.close()
+        await yt.runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_rejected_screen_is_replaced_once(monkeypatch):
+    import aiohttp
+
+    async def run():
+        yt = FakeYouTube()
+        await yt.start(monkeypatch)
+        yt.screens["kept" * 16] = "kept+secret="
+        yt.refuse.add("kept" * 16)                       # YouTube no longer takes the stored screen
+        lounge, saved = _session(screen_id="kept" * 16, screen_secret="kept+secret=")
+        await lounge.begin()
+        assert lounge.ready and yt.generated == 1 and saved[0][0].startswith("screen1")
+        await lounge.close()
+
+        yt.refuse_all = True                             # …nor a new one: one new screen, then the error
+        lounge, saved = _session(screen_id="kept" * 16, screen_secret="kept+secret=")
+        try:
+            await lounge.begin()
+            raise AssertionError("bind should fail")
+        except aiohttp.ClientResponseError as err:
+            assert err.status == 403
+        assert yt.generated == 2 and saved == [] and not lounge.ready
+        try:                                             # the next attempt keeps that screen (run() backs off)
+            await lounge.begin()
+        except aiohttp.ClientResponseError:
+            pass
+        assert yt.generated == 2
+        await lounge.close()
+        await yt.runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_transient_errors_keep_a_proven_screen(monkeypatch):
+    import aiohttp
+
+    async def run():
+        yt = FakeYouTube()
+        await yt.start(monkeypatch)
+        yt.screens["kept" * 16] = "kept+secret="
+        for status in (429, 500, 503):                   # rate limit, YouTube down: not a refusal
+            yt.bind_status = status
+            lounge, saved = _session(screen_id="kept" * 16, screen_secret="kept+secret=")
+            try:
+                await lounge.begin()
+                raise AssertionError("bind should fail")
+            except aiohttp.ClientResponseError as err:
+                assert err.status == status
+            assert yt.generated == 0 and lounge.screen_id == "kept" * 16 and saved == []
+            await lounge.close()
+        yt.bind_status = None
+        yt.init_body = b'5\n[[0,["noop"]]\n]\n'      # bound without a session id: a protocol surprise
+        lounge, saved = _session(screen_id="kept" * 16, screen_secret="kept+secret=")
+        try:
+            await lounge.begin()
+            raise AssertionError("bind should fail")
+        except cr.LoungeError:
+            pass
+        assert yt.generated == 0 and lounge.screen_id == "kept" * 16 and saved == []
+        await lounge.close()
+        await yt.runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_linked_only_once_the_long_poll_opens(monkeypatch, caplog):
+    import logging
+
+    async def run():
+        yt = FakeYouTube()
+        await yt.start(monkeypatch)
+        trouble = []
+        lounge, _ = _session(on_trouble=trouble.append)
+        yt.poll_status = 404                             # bind works, the long-poll is refused: a failure
+        task = asyncio.get_running_loop().create_task(lounge.run())
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if lounge.failures:
+                break
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert lounge.failures == 1
+
+        yt.poll_status = 200                             # the long-poll opens: linked, the issue goes
+        lounge._trouble = "long-poll refused (HTTP 404)"
+        await lounge.begin()
+        listen = asyncio.get_running_loop().create_task(lounge._listen())
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if lounge._poll is not None:
+                break
+        assert lounge.failures == 0 and trouble == [None]
+        lounge.restart()
+        yt.release.set()
+        await listen
+        await lounge.close()
+        await yt.runner.cleanup()
+
+    caplog.set_level(logging.DEBUG, logger=cr.__name__)
+    asyncio.run(run())
+    assert [r for r in caplog.records if "long-poll refused (HTTP 404)" in r.getMessage()]
+
+
+def test_failures_logged_once_without_tokens_and_reported(monkeypatch, caplog):
+    import logging
+
+    async def run():
+        yt = FakeYouTube()
+        await yt.start(monkeypatch)
+        yt.refuse_all = True
+        trouble = []
+        lounge, _ = _session(on_trouble=trouble.append)
+        task = asyncio.get_running_loop().create_task(lounge.run())
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if lounge.failures:
+                break
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        await lounge.close()
+        await yt.runner.cleanup()
+        return trouble
+
+    caplog.set_level(logging.DEBUG, logger=cr.__name__)
+    assert asyncio.run(run()) == []
+    (rec,) = [r for r in caplog.records if "lounge session failed" in r.getMessage()]
+    assert rec.levelno == logging.WARNING
+    assert "HTTP 403 Invalid or missing screen id secret." in rec.getMessage()
+    assert not [r for r in caplog.records if "loungeIdToken" in r.getMessage() or "-tok" in r.getMessage()]
+
+    # The same error again: debug only. A repair issue once failures went on for
+    # TROUBLE_AFTER_S (not for a short outage), updated when the error changes,
+    # gone once linked; a relapse is logged as news again.
+    caplog.clear()
+    trouble = []
+    lounge, _ = _session(on_trouble=trouble.append)
+    for _ in range(cr.TROUBLE_AFTER + 1):
+        lounge._failed(cr.LoungeError("no lounge token"), 5, False)
+    assert [r.levelno for r in caplog.records] == [logging.WARNING] + [logging.DEBUG] * cr.TROUBLE_AFTER
+    assert trouble == []
+    lounge._failing_since -= cr.TROUBLE_AFTER_S
+    lounge._failed(cr.LoungeError("no lounge token"), 5, False)
+    lounge._failed(cr.LoungeError("no lounge token"), 5, False)
+    assert trouble == ["no lounge token"]
+    lounge._failed(cr.LoungeError("other"), 5, False)
+    assert caplog.records[-1].levelno == logging.WARNING and trouble == ["no lounge token", "other"]
+    lounge._bound()
+    assert trouble == ["no lounge token", "other", None] and lounge.failures == 0
+    lounge._bound()
+    assert trouble == ["no lounge token", "other", None]
+    lounge._failed(cr.LoungeError("other"), 5, False)
+    assert caplog.records[-1].levelno == logging.WARNING
+
+
 # ── SSDP ──
 
-TARGET = cr.SsdpTarget("1234-uuid", "http://192.168.0.247:8765/dial/kitchen/ssdp/device-desc.xml")
+TARGET = cr.SsdpTarget("1234-uuid", "http://192.0.2.10:8765/dial/kitchen/ssdp/device-desc.xml")
 
 
 def _msearch(st):
@@ -129,7 +438,7 @@ class FakeVideo:
 
 def _receiver():
     video = FakeVideo()
-    r = cr.YouTubeReceiver("Kitchen iPad", cr.PanelPlayer(video, "kitchen"), base_url="http://192.168.0.247:8765/dial/kitchen")
+    r = cr.YouTubeReceiver("Kitchen iPad", cr.PanelPlayer(video, "kitchen"), base_url="http://192.0.2.10:8765/dial/kitchen")
     sent = []
 
     async def send(msgs):
@@ -353,8 +662,9 @@ def test_receivers_follow_the_option_and_the_panels(monkeypatch):
         return server
 
     async def source_ip():
-        return "192.168.0.247"
-    stored = {"kitchen": {"uuid": "u-1", "screen_id": "s-1", "device_id": "d-1"}}
+        return "192.0.2.10"
+    stored = {"kitchen": {"uuid": "u-1", "screen_id": "s-1", "screen_id_secret": "sec", "device_id": "d-1"},
+              "office": {"uuid": "u-2", "screen_id": "old", "device_id": "d-2"}}
     bridge = SimpleNamespace(
         entry=SimpleNamespace(options={}),
         cfg={"devices": [{"device_id": "kitchen"}, {"device_id": "bad id/x"}, {"device_id": "office"}]},
@@ -362,20 +672,34 @@ def test_receivers_follow_the_option_and_the_panels(monkeypatch):
         _storage_helper=SimpleNamespace(get_cast=lambda did: dict(stored.get(did, {}))),
     )
 
+    from homeassistant.helpers import issue_registry as ir
+    ir.async_create_issue.reset_mock()
+    ir.async_delete_issue.reset_mock()
+    hass = MagicMock()
+
     async def run():
-        cast = cr.PanelCast(MagicMock(), bridge)
+        cast = cr.PanelCast(hass, bridge)
         await cast.async_sync()                           # on by default
         assert sorted(cast.receivers) == ["kitchen", "office"]
         k = cast.receivers["kitchen"]
-        assert (k.uuid, k.lounge.screen_id, k.params.id) == ("u-1", "s-1", "d-1")   # pairing survives restarts
-        assert k.location == "http://192.168.0.247:8765/dial/kitchen/ssdp/device-desc.xml" and k.name == "Kitchen iPad"
-        assert server.mounts["dial"] == cast._dial and cast.ssdp.running and cast.ssdp.iface == "192.168.0.247"
-        assert {t.uuid for t in cast._targets()} == {"u-1", cast.receivers["office"].uuid}
+        assert (k.uuid, k.lounge.screen_id, k.lounge.screen_secret, k.params.id) == ("u-1", "s-1", "sec", "d-1")   # pairing survives restarts
+        o = cast.receivers["office"]
+        assert (o.uuid, o.lounge.screen_id, o.params.id) == ("u-2", None, "d-2")   # no secret: a new screen
+        assert k.location == "http://192.0.2.10:8765/dial/kitchen/ssdp/device-desc.xml" and k.name == "Kitchen iPad"
+        assert server.mounts["dial"] == cast._dial and cast.ssdp.running and cast.ssdp.iface == "192.0.2.10"
+        assert {t.uuid for t in cast._targets()} == {"u-1", "u-2"}
+        k.lounge.on_trouble("HTTP 403 Forbidden")       # a repair issue per panel
+        ir.async_create_issue.assert_called_once_with(
+            hass, "ha_mqtt_dash", "youtube_cast_kitchen", is_fixable=False, is_persistent=False,
+            severity=ir.IssueSeverity.WARNING, translation_key="youtube_cast_failed",
+            translation_placeholders={"panel": "Kitchen iPad", "error": "HTTP 403 Forbidden"})
         bridge.cfg["devices"] = [{"device_id": "kitchen"}]
         await cast.async_sync()
         assert list(cast.receivers) == ["kitchen"] and cast.receivers["kitchen"] is k
+        ir.async_delete_issue.assert_called_with(hass, "ha_mqtt_dash", "youtube_cast_office")   # panel gone: its issue too
         bridge.entry.options = {"yt_cast": False}
         await cast.async_sync()
         assert cast.receivers == {} and "dial" not in server.mounts and cast.ssdp is None
+        ir.async_delete_issue.assert_called_with(hass, "ha_mqtt_dash", "youtube_cast_kitchen")
 
     asyncio.run(run())

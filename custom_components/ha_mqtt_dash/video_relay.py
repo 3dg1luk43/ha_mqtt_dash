@@ -582,7 +582,11 @@ class PanelVideo:
     async def _ensure_server(self) -> MjpegServer:
         if not self.server:
             self.server = MjpegServer(port=self.port)
-            await self.server.start()
+            try:
+                await self.server.start()
+            except BaseException:   # port taken…: try again next time, don't keep a dead server
+                self.server = None
+                raise
         return self.server
 
     async def _ensure_yt_dlp(self) -> None:

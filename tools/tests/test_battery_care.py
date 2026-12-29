@@ -75,9 +75,15 @@ def test_fail_safe_charges_when_reports_stop():
 
 
 def _due(bc, care):
-    """Make a battery reading due and leave the startup grace period."""
-    care._last_report["kitchen"] = time.monotonic() - bc.CHECK_WHILE_RESTING - 1
+    """Make a battery reading due (long enough ago that the battery may have
+    reached either level) and leave the startup grace period."""
+    care._last_report["kitchen"] = time.monotonic() - 3 * 3600
     care._started -= bc.STARTUP_GRACE + 1
+
+
+def _settle(bc, care):
+    """The charger has been on long enough to judge the panel."""
+    care._charger_since["kitchen"] = time.monotonic() - bc.CHARGE_SETTLE
 
 
 def test_reachable_panel_is_asked_over_mqtt_only():
@@ -188,6 +194,7 @@ def _not_charging(bc, care, bridge, battery=50):
     bc.POWER_GAP = 0
     care._started -= bc.STARTUP_GRACE
     bridge._telemetry["kitchen"]["charging"] = False
+    _settle(bc, care)
     return _report(care, bridge, battery)
 
 
@@ -198,23 +205,142 @@ def test_a_charger_the_panel_refuses_is_replugged_at_most_hourly():
     _run_tasks(care)
     assert charger["calls"][-2:] == ["turn_off", "turn_on"] and charger["state"] == "on"
     calls = len(charger["calls"])
+    _settle(bc, care)
     _report(care, bridge, 50)                  # still not charging, but re-plugged a moment ago
     _run_tasks(care)
     assert len(charger["calls"]) == calls
 
 
-def test_replugging_gives_up_and_a_charging_panel_resets_it():
+def test_replugging_gives_up_and_a_gaining_panel_resets_it():
     bc, care, bridge, charger = _care()
+    charger["calls"] = []
     _not_charging(bc, care, bridge)
-    for _ in range(bc.REPLUG_TRIES):
+    _run_tasks(care)
+    for _ in range(bc.REPLUG_TRIES - 1):
         care._last_replug.pop("kitchen", None)
+        _settle(bc, care)
         _report(care, bridge, 50)
         _run_tasks(care)
+    assert charger["calls"].count("turn_off") == bc.REPLUG_TRIES == care._replug_tries["kitchen"]
     care._last_replug.pop("kitchen", None)
-    calls = len(charger["calls"])
+    _settle(bc, care)
     st = _report(care, bridge, 50)
     _run_tasks(care)
-    assert len(charger["calls"]) == calls and "10 W" in st["warning"]
+    assert charger["calls"].count("turn_off") == bc.REPLUG_TRIES and "10 W" in st["warning"]   # gave up
     bridge._telemetry["kitchen"]["charging"] = True
-    _report(care, bridge, 52)
+    _report(care, bridge, 55)                  # gaining again
     assert "kitchen" not in care._replug_tries
+
+
+def test_a_panel_read_only_through_charger_wakes_resets_its_replug_tries():
+    # Each reading follows a charger wake, which restarts the settle time: a
+    # higher reading than at the re-plug still shows the charger works.
+    bc, care, bridge, charger = _care()
+    _not_charging(bc, care, bridge, battery=40)
+    _run_tasks(care)
+    assert care._replug_tries["kitchen"] == 1
+    bridge._telemetry["kitchen"]["charging"] = True
+    care.note_link("kitchen", "offline")
+    _due(bc, care)
+    asyncio.run(care._tick_device("kitchen"))
+    assert charger["calls"][-2:] == ["turn_off", "turn_on"]          # woken with the charger
+    bridge._telemetry["kitchen"]["battery"] = 55
+    care.note_report("kitchen")
+    _run_tasks(care)
+    assert "kitchen" not in care._replug_tries
+
+
+def test_falling_is_seen_across_charger_wakes():
+    bc, care, bridge, charger = _care()
+    care._started -= bc.STARTUP_GRACE
+    bridge._telemetry["kitchen"]["charging"] = True
+    _settle(bc, care)
+    assert "warning" not in _report(care, bridge, 60)
+    care.note_link("kitchen", "offline")
+    _due(bc, care)
+    asyncio.run(care._tick_device("kitchen"))                         # power-cycled to wake it
+    bridge._telemetry["kitchen"]["battery"] = 50
+    care.note_report("kitchen")
+    _run_tasks(care)
+    _settle(bc, care)
+    assert "fell from 60% to 50%" in _report(care, bridge, 50)["warning"]
+    _run_tasks(care)
+    assert charger["calls"][-2:] == ["turn_off", "turn_on"] and care._replug_tries["kitchen"] == 1
+
+
+def test_a_pause_forgets_the_charge_history():
+    # Disabled while charging at 70 %, used on battery, enabled again at 40 %:
+    # not a battery that "fell while charging".
+    bc, care, bridge, charger = _care()
+    care._started -= bc.STARTUP_GRACE
+    bridge._telemetry["kitchen"]["charging"] = True
+    _settle(bc, care)
+    _report(care, bridge, 70)
+    asyncio.run(care.async_update_settings("kitchen", {"enabled": False}))
+    _report(care, bridge, 40)
+    asyncio.run(care.async_update_settings("kitchen", {"enabled": True}))
+    _settle(bc, care)
+    assert "warning" not in _report(care, bridge, 40)
+
+
+def test_an_unavailable_charger_blip_keeps_the_history():
+    bc, care, bridge, charger = _care()
+    care._started -= bc.STARTUP_GRACE
+    bridge._telemetry["kitchen"]["charging"] = True
+    _settle(bc, care)
+    _report(care, bridge, 50)
+    charger["state"] = "unavailable"
+    _report(care, bridge, 45)
+    charger["state"] = "on"
+    assert "fell from 50% to 40%" in _report(care, bridge, 40)["warning"]
+    _run_tasks(care)
+    assert charger["calls"][-2:] == ["turn_off", "turn_on"] and care._replug_tries["kitchen"] == 1
+
+
+def test_charger_just_switched_on_is_not_replugged():
+    # At the start level the panel still says "not charging" from before: that
+    # is no reason to cut the power again right away.
+    bc, care, bridge, charger = _care()
+    _report(care, bridge, 60)
+    charger["state"], charger["calls"] = "off", []
+    care._started -= bc.STARTUP_GRACE
+    bridge._telemetry["kitchen"]["charging"] = False
+    st = _report(care, bridge, 35)
+    _run_tasks(care)
+    assert charger["calls"] == ["turn_on"] and "warning" not in st
+    _settle(bc, care)
+    assert "not charging" in _report(care, bridge, 35)["warning"]   # still not charging once settled
+    _run_tasks(care)
+    assert charger["calls"][-2:] == ["turn_off", "turn_on"]
+
+
+def test_battery_falling_while_charging_is_replugged():
+    # The iPad says "charging" but the screen draws more than the charger gives.
+    bc, care, bridge, charger = _care()
+    care._started -= bc.STARTUP_GRACE
+    bridge._telemetry["kitchen"]["charging"] = True
+    _settle(bc, care)
+    assert "warning" not in _report(care, bridge, 35)
+    assert "warning" not in _report(care, bridge, 30)
+    st = _report(care, bridge, 25)
+    assert "fell from 35% to 25%" in st["warning"]
+    _run_tasks(care)
+    assert charger["calls"][-2:] == ["turn_off", "turn_on"] and care._replug_tries["kitchen"] == 1
+    _settle(bc, care)
+    assert "warning" not in _report(care, bridge, 25)               # judged afresh after the re-plug
+
+
+def test_no_charger_wake_before_a_level_can_have_been_reached():
+    # Charging from 10 % with the panel offline: power-cycling it every 30 min
+    # only lights the screen and costs charge time.
+    bc, care, bridge, charger = _care()
+    _report(care, bridge, 10)
+    charger["calls"] = []
+    care.note_link("kitchen", "offline")
+    care._started -= bc.STARTUP_GRACE + 1
+    care._last_report["kitchen"] = time.monotonic() - 3600
+    asyncio.run(care._tick_device("kitchen"))
+    assert charger["calls"] == []
+    care._last_report["kitchen"] = time.monotonic() - (80 - 10) * 3600 / bc.FASTEST_CHANGE
+    asyncio.run(care._tick_device("kitchen"))
+    assert charger["calls"] == ["turn_off", "turn_on"]

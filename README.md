@@ -58,6 +58,8 @@ Full schema reference: [Profiles and widgets](docs/profiles_and_widgets.md)
 - [Installation](docs/installation.md)
 - [Profiles and widgets](docs/profiles_and_widgets.md)
 - [MQTT topics](docs/mqtt_topics.md)
+- [Video and casting](docs/video.md)
+- [Announcements (text-to-speech)](docs/announcements.md)
 - [iOS deployment guide](docs/ios_deployment.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [How to report issues](docs/issue_reporting.md)
@@ -65,13 +67,14 @@ Full schema reference: [Profiles and widgets](docs/profiles_and_widgets.md)
 ## Integration highlights
 
 - **Panels register themselves** — setup asks nothing; a panel appears as a device when the app first connects.
-- **Per-panel entities** — battery, charging, online, last contact, keep awake, brightness, screensaver, orientation, reload, wake screen, check battery and battery care. Panel settings live only in HA and reach the panel at once.
+- **Per-panel entities** — battery, charging, online, last contact, keep awake, brightness, screensaver, orientation, reload, wake screen, check battery, battery care, and Video and Speaker media players. Panel settings live only in HA and reach the panel at once.
 - **Notifications** — a notify entity per panel (`notify.send_message`).
 - **State mirroring** — the entities your layouts use are mirrored to retained MQTT topics automatically. No separate MQTT Statestream setup.
 - **Diagnostics** — Download diagnostics shows what each panel receives, with secrets removed.
 - **Multi-page support** — profiles can contain a `pages` array; all pages receive live MQTT updates simultaneously.
 - **Built-in editor** — design layouts in Home Assistant (admin-only panel, optional sidebar entry) and deploy them to a panel in one click.
 - **Video (experimental)** — play YouTube links or video URLs on a panel from HA, or cast from the YouTube app ([docs/video.md](docs/video.md)).
+- **Announcements** — a Speaker media player per panel is a text-to-speech target: HA wakes the panel, it speaks and goes back to sleep ([docs/announcements.md](docs/announcements.md)).
 - **Wake and battery care** — wake a sleeping panel from HA, read its battery without waking it, and keep an old iPad's battery between two levels with a smart plug (optionally only while someone is home).
 
 ## Onboarding flow

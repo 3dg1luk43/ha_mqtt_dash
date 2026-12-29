@@ -1,4 +1,4 @@
-"""Requests to panels that must arrive: video, casting, notifications.
+"""Requests to panels that must arrive: video, casting, notifications, announcements.
 
 MQTT only reaches a panel whose link is up, and the broker notices a dead link
 late (a sleeping iPad's keepalive is 15 min). So each such request carries an
@@ -27,9 +27,10 @@ POWER_WAKE_AFTER = 12       # …this long: wake it with the charger plug
 POWER_WAKE_EVERY = 180      # charger wakes for requests at most this often per panel
 FLUSH_GAP = 2               # re-sending everything on contact at most this often
 
-# Time to live per kind: a video started minutes late is still wanted, a pause isn't
-TTL = {"play_video": 180, "stop_video": 60, "video_control": 30, "notify": 900}
-WAKE_FOR = ("play_video", "notify")   # a stop or a pause isn't worth waking a sleeping panel for
+# Time to live per kind: a video started minutes late is still wanted, a pause isn't;
+# an announcement two minutes late still is (a charger wake takes about one)
+TTL = {"play_video": 180, "stop_video": 60, "video_control": 30, "notify": 900, "play_audio": 120, "stop_audio": 30}
+WAKE_FOR = ("play_video", "notify", "play_audio")   # a stop or a pause isn't worth waking a sleeping panel for
 
 
 class PanelOutbox:
@@ -57,6 +58,9 @@ class PanelOutbox:
                 mine.pop(old)
         if kind == "stop_video":   # a video that never started needn't start (or pause) now
             for old in [r for r, it in mine.items() if it["kind"] in ("play_video", "video_control")]:
+                mine.pop(old)
+        if kind == "stop_audio":   # nor announcements still on their way (several play one after another)
+            for old in [r for r, it in mine.items() if it["kind"] in ("play_audio", "stop_audio")]:
                 mine.pop(old)
         mine[rid] = item
         await self._send(item)
