@@ -114,6 +114,7 @@ class BatteryCare:
         self._replug_tries: Dict[str, int] = {}          # re-plugs since the panel last charged
         self._charger_since: Dict[str, float] = {}       # charger on since (monotonic)
         self._charge_high: Dict[str, int] = {}           # highest reading since the charger settled
+        self._replug_level: Dict[str, int] = {}          # battery at the last re-plug
         self._status: Dict[str, Dict[str, Any]] = {}
         self._unsub = None
 
@@ -261,7 +262,8 @@ class BatteryCare:
                 await self._switch(charger, False)
                 await asyncio.sleep(POWER_GAP)
             await self._switch(charger, True)
-            self._powered_on(device_id)
+            # The charger was on before and is again: a battery falling since still counts
+            self._powered_on(device_id, keep_high=True)
         except Exception:
             _LOGGER.warning("battery care: could not switch %s", charger, exc_info=True)
         pend = self._pending.get(device_id)
@@ -274,6 +276,9 @@ class BatteryCare:
         self._replugging.add(device_id)
         self._last_replug[device_id] = time.monotonic()
         self._replug_tries[device_id] = self._replug_tries.get(device_id, 0) + 1
+        battery = ((self.bridge._telemetry or {}).get(device_id) or {}).get("battery")
+        if battery is not None:
+            self._replug_level[device_id] = battery
         _LOGGER.info("battery care %s: charger %s is on but the panel isn't charging: re-plugging it (try %s)",
                      device_id, charger, self._replug_tries[device_id])
         try:
@@ -287,9 +292,16 @@ class BatteryCare:
             self._replugging.discard(device_id)
         await self.async_evaluate(device_id)
 
-    def _powered_on(self, device_id: str) -> None:
-        """The charger has just been (re)connected: judge the panel afresh once it settles."""
+    def _powered_on(self, device_id: str, *, keep_high: bool = False) -> None:
+        """The charger has just been (re)connected: judge the panel once it settles
+        (afresh, unless it was only power-cycled to wake the panel)."""
         self._charger_since[device_id] = time.monotonic()
+        if not keep_high:
+            self._charge_high.pop(device_id, None)
+
+    def _forget_charge(self, device_id: str) -> None:
+        """Charger off, or battery care not watching: no charge history to judge by."""
+        self._charger_since.pop(device_id, None)
         self._charge_high.pop(device_id, None)
 
     def _wake_allowed(self, device_id: str, charging: Optional[bool]) -> bool:
@@ -378,13 +390,16 @@ class BatteryCare:
         last = self._last_report.get(device_id)
 
         if not cfg["enabled"]:
+            self._forget_charge(device_id)
             status["state"] = "disabled"
             return self._publish_status(device_id, status)
         if not cfg["charger"]:
+            self._forget_charge(device_id)
             status["state"] = "no_charger"
             status["reason"] = "Pick the charger plug in the integration options (Battery care)"
             return self._publish_status(device_id, status)
         if not self.someone_home(cfg):
+            self._forget_charge(device_id)
             status["state"] = "away"
             status["reason"] = "nobody home: paused, charger left as it is"
             return self._publish_status(device_id, status)
@@ -396,6 +411,11 @@ class BatteryCare:
         in_grace = (now - self._started) < STARTUP_GRACE
         pend = self._pending.get(device_id) or {}
         restore = self._restore.pop(device_id, None)
+        if battery is not None and not stale:
+            level = self._replug_level.get(device_id)
+            if level is not None and battery > level:   # charged since the last re-plug: it worked
+                self._replug_tries.pop(device_id, None)
+                self._replug_level.pop(device_id, None)
 
         want: Optional[bool] = None
         if device_id in self._replugging:
@@ -415,6 +435,8 @@ class BatteryCare:
         elif battery >= cfg["stop"]:
             want = False
             status["reason"] = f"battery {battery}% ≥ {cfg['stop']}%"
+            self._replug_tries.pop(device_id, None)   # charged full: the charger works
+            self._replug_level.pop(device_id, None)
         else:
             status["reason"] = f"holding between {cfg['start']}% and {cfg['stop']}%"
             want = restore  # after a check-wake: back to how the charger was
@@ -429,11 +451,11 @@ class BatteryCare:
                     self._powered_on(device_id)
             except Exception:
                 _LOGGER.warning("battery care: could not %s %s", service, cfg["charger"], exc_info=True)
-        if not charger_on:
-            self._charger_since.pop(device_id, None)
-            self._charge_high.pop(device_id, None)
-        elif device_id not in self._charger_since:   # switched on by someone else, or found on at start
+        if charger_on is False:
+            self._forget_charge(device_id)
+        elif charger_on and device_id not in self._charger_since:   # switched on by someone else, or found on at start
             self._powered_on(device_id)
+        # (unavailable for a moment: keep what we know)
         if pend.get("kind") == "wake":
             status["state"] = "checking"
         elif charger_on is None:
