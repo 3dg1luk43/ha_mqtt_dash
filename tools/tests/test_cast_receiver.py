@@ -377,7 +377,7 @@ def test_failures_logged_once_without_tokens_and_reported(monkeypatch, caplog):
 
 # ── SSDP ──
 
-TARGET = cr.SsdpTarget("1234-uuid", "http://192.168.0.247:8765/dial/kitchen/ssdp/device-desc.xml")
+TARGET = cr.SsdpTarget("1234-uuid", "http://192.0.2.10:8765/dial/kitchen/ssdp/device-desc.xml")
 
 
 def _msearch(st):
@@ -438,7 +438,7 @@ class FakeVideo:
 
 def _receiver():
     video = FakeVideo()
-    r = cr.YouTubeReceiver("Kitchen iPad", cr.PanelPlayer(video, "kitchen"), base_url="http://192.168.0.247:8765/dial/kitchen")
+    r = cr.YouTubeReceiver("Kitchen iPad", cr.PanelPlayer(video, "kitchen"), base_url="http://192.0.2.10:8765/dial/kitchen")
     sent = []
 
     async def send(msgs):
@@ -662,7 +662,7 @@ def test_receivers_follow_the_option_and_the_panels(monkeypatch):
         return server
 
     async def source_ip():
-        return "192.168.0.247"
+        return "192.0.2.10"
     stored = {"kitchen": {"uuid": "u-1", "screen_id": "s-1", "screen_id_secret": "sec", "device_id": "d-1"},
               "office": {"uuid": "u-2", "screen_id": "old", "device_id": "d-2"}}
     bridge = SimpleNamespace(
@@ -685,8 +685,8 @@ def test_receivers_follow_the_option_and_the_panels(monkeypatch):
         assert (k.uuid, k.lounge.screen_id, k.lounge.screen_secret, k.params.id) == ("u-1", "s-1", "sec", "d-1")   # pairing survives restarts
         o = cast.receivers["office"]
         assert (o.uuid, o.lounge.screen_id, o.params.id) == ("u-2", None, "d-2")   # no secret: a new screen
-        assert k.location == "http://192.168.0.247:8765/dial/kitchen/ssdp/device-desc.xml" and k.name == "Kitchen iPad"
-        assert server.mounts["dial"] == cast._dial and cast.ssdp.running and cast.ssdp.iface == "192.168.0.247"
+        assert k.location == "http://192.0.2.10:8765/dial/kitchen/ssdp/device-desc.xml" and k.name == "Kitchen iPad"
+        assert server.mounts["dial"] == cast._dial and cast.ssdp.running and cast.ssdp.iface == "192.0.2.10"
         assert {t.uuid for t in cast._targets()} == {"u-1", "u-2"}
         k.lounge.on_trouble("HTTP 403 Forbidden")       # a repair issue per panel
         ir.async_create_issue.assert_called_once_with(
