@@ -74,6 +74,25 @@ def test_video_requests_reach_the_panel():
     assert bridge.outbox.pending("kitchen") == 0
 
 
+def test_speaker_requests_reach_the_panel():
+    bridge, hass = _bridge_with_configs()
+    from custom_components.ha_mqtt_dash import mqtt_bridge as mb
+    mb.mqtt.async_publish.reset_mock()
+    asyncio.run(bridge.async_send_device_request("kitchen", "play_audio", {"url": "http://x/audio/c1.mp3", "id": "c1"}))
+    (call,) = mb.mqtt.async_publish.call_args_list
+    sent = json.loads(call.args[2])
+    assert call.args[1] == "mqttdash/dev/kitchen/request" and call.kwargs.get("qos") == 1
+    assert {k: v for k, v in sent.items() if k != "rid"} == {"action": "play_audio", "url": "http://x/audio/c1.mp3", "id": "c1"}
+    undelivered = []
+    bridge.audio.note_undelivered = lambda did, cid: undelivered.append((did, cid))
+    bridge._outbox_expired("kitchen", sent)
+    assert undelivered == [("kitchen", "c1")]
+    asyncio.run(bridge.async_send_device_request("kitchen", "stop_audio"))
+    assert bridge.outbox.pending("kitchen") == 1        # the stop replaced the waiting announcement
+    asyncio.run(bridge.async_send_device_request("kitchen", "format_disk"))
+    assert len(mb.mqtt.async_publish.call_args_list) == 2
+
+
 def test_a_command_resent_by_the_panel_runs_once():
     bridge, hass = _bridge_with_configs()
     calls = []

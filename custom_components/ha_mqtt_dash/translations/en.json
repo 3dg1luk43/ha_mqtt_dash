@@ -144,6 +144,9 @@
     "media_player": {
       "video": {
         "name": "Video"
+      },
+      "speaker": {
+        "name": "Speaker"
       }
     }
   },

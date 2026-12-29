@@ -6,7 +6,12 @@ All notable changes to iPad MQTT Dashboard (integration, editor and the iPad app
 
 ## 0.6.2 - Unreleased
 
+### iOS App
+- **Announcements:** the panel plays what HA's Speaker sends, one after another. A sleeping panel wakes for them and locks again a few seconds after the last one, unless someone touched it, Keep awake is on, a timer runs or a video plays. The screen doesn't lock mid-announcement; a playing video (also a cast) pauses and continues afterwards; timers keep running.
+- HA's sleep request (after a battery check) no longer locks a panel that plays a video or an announcement.
+
 ### Home Assistant Integration
+- **Speaker media player per panel, a text-to-speech target** (`tts.speak` with `media_player.<panel>_speaker`; also short sounds from the media library or a URL). HA fetches the audio itself and serves it from the video server, so the panel never needs to reach HA's own port; Ogg, FLAC and WebM are converted to MP3. Delivered like video: re-sent and the panel woken (over MQTT, then by its charger plug) until it has it. Needs the 0.6.2 app. See [Announcements](docs/announcements.md).
 - **Fixed: casting from the YouTube app stopped working** (since mid-December 2026 the panels no longer showed up under Cast, and HA logged "lounge session failed … Invalid or missing screen id secret" every 5 minutes). YouTube now requires a secret with each TV's screen id; the receiver gets one, keeps it and sends it on every request. Phones see each panel as a new TV once: cast to it again from the app. A panel whose stored screen YouTube rejects gets a new one once before backing off.
 - YouTube cast errors are logged once instead of every retry, no longer write YouTube's session tokens into the log, and after three failed attempts in a row show a repair issue that clears itself once casting works again.
 - **Fixed: battery care flicking the screen on and off and letting the panel run flat.** It now detects a battery that falls while the panel says it is charging (screen drawing more than the charger gives) and re-plugs it like one that isn't charging. It no longer re-plugs right after switching the charger on, and doesn't power-cycle the plug for a reading before the battery can have reached a level (it did every 30 min from 0 %).

@@ -71,3 +71,19 @@ def test_power_wakes_are_rate_limited_per_panel():
     asyncio.run(ob.send("kitchen", "t", {"action": "notify", "message": "b"}, "notify"))
     _run_until(ob, clock, 1040)
     assert sum(1 for _, _, power in wakes if power) == 1
+
+
+def test_announcements_wake_the_panel_queue_and_a_stop_drops_them():
+    ob, clock, sent, wakes, expired = _outbox()
+    for i in range(2):   # several announcements: all of them go, in order
+        asyncio.run(ob.send("kitchen", "t", {"action": "play_audio", "id": f"c{i}"}, "play_audio"))
+    assert ob.pending("kitchen") == 2 and [p["id"] for _, _, p in sent] == ["c0", "c1"]
+    _run_until(ob, clock, 1000 + dl.POWER_WAKE_AFTER + 1)
+    assert [power for _, _, power in wakes] == [False, False, True]   # MQTT wake per request, one charger wake
+    asyncio.run(ob.send("kitchen", "t", {"action": "stop_audio"}, "stop_audio"))
+    assert ob.pending("kitchen") == 1                    # only the stop is left to deliver
+    _run_until(ob, clock, clock.t + dl.TTL["stop_audio"] + 2)
+    assert expired == [("kitchen", "stop_audio")]
+    asyncio.run(ob.send("kitchen", "t", {"action": "play_audio", "id": "late"}, "play_audio"))
+    _run_until(ob, clock, clock.t + dl.TTL["play_audio"] + 2)
+    assert expired[-1] == ("kitchen", "play_audio")

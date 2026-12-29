@@ -1,0 +1,156 @@
+import asyncio
+import json
+import socket
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from custom_components.ha_mqtt_dash import speaker as sp
+from custom_components.ha_mqtt_dash import video_relay as vr
+
+MP3 = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\xff\xfb\x90\x00" * 50
+TTS_ID = "media-source://tts/tts.piper?message=Dinner%20is%20ready&language=en&tts_options=%7B%7D"
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_formats_are_told_by_their_bytes():
+    assert sp.sniff(MP3) == "mp3" and sp.sniff(b"\xff\xfb\x90\x00") == "mp3"
+    assert sp.sniff(b"\xff\xf1\x50\x80") == "aac"
+    assert sp.sniff(b"RIFF\x24\x00\x00\x00WAVEfmt ") == "wav"
+    assert sp.sniff(b"\x00\x00\x00\x20ftypM4A ") == "m4a"
+    assert sp.sniff(b"FORM\x00\x00\x00\x00AIFF") == "aiff" and sp.sniff(b"caff\x00\x01") == "caf"
+    assert sp.sniff(b"OggS\x00\x02") == "ogg" and sp.sniff(b"fLaC\x00") == "flac"
+    assert sp.sniff(b"<html>") is None
+    assert {"mp3", "aac", "m4a", "wav", "aiff", "caf"} == set(sp.PLAYABLE)
+
+
+def test_titles():
+    assert sp.tts_message(TTS_ID) == "Dinner is ready"
+    assert sp.clip_title(TTS_ID) == "Dinner is ready"
+    assert sp.clip_title("media-source://media_source/local/sounds/doorbell.mp3") == "doorbell.mp3"
+    assert sp.clip_title("http://nas/a.mp3", "Doorbell") == "Doorbell"
+    assert len(sp.clip_title("media-source://tts/x?message=" + "a" * 200)) == 80
+
+
+class Harness:
+    """PanelAudio with a real video server, a fake TTS engine and a recording bridge."""
+
+    def __init__(self, monkeypatch, audio=("mp3", MP3)):
+        import homeassistant.components.media_source as ms
+        import homeassistant.components.tts as tts
+        self.audio_out = audio
+        self.tts_calls = []
+
+        async def tts_audio(hass, media_id):
+            self.tts_calls.append(media_id)
+            return self.audio_out
+        monkeypatch.setattr(tts, "async_get_media_source_audio", tts_audio, raising=False)
+        monkeypatch.setattr(ms, "is_media_source_id", lambda m: m.startswith("media-source://"), raising=False)
+        self.server = vr.MjpegServer(host="127.0.0.1", port=_free_port())
+        self.sent = []
+
+        async def ensure_server():
+            return self.server
+
+        async def source_ip():
+            return "127.0.0.1"
+
+        async def send(device_id, action, extra=None):
+            self.sent.append((device_id, action, dict(extra or {})))
+        self.bridge = SimpleNamespace(video=SimpleNamespace(port=self.server.port, server=self.server,
+                                                            _ensure_server=ensure_server, _source_ip=source_ip),
+                                      async_send_device_request=send)
+        self.audio = sp.PanelAudio(MagicMock(), self.bridge)
+
+    async def report(self, device_id, **ev):
+        msg = SimpleNamespace(topic=f"mqttdash/dev/{device_id}/audio", payload=json.dumps(ev))
+        await self.audio._on_panel_event(msg)
+
+
+def test_tts_reaches_the_panel_and_follows_its_reports(monkeypatch):
+    import aiohttp
+    h = Harness(monkeypatch)
+
+    async def run():
+        await h.server.start()
+        clip = await h.audio.async_play("kitchen", TTS_ID)
+        assert h.tts_calls == [TTS_ID]                     # straight from the engine, no HTTP to HA
+        ((did, action, extra),) = h.sent
+        assert (did, action) == ("kitchen", "play_audio") and extra["id"] == clip and extra["title"] == "Dinner is ready"
+        assert extra["url"] == f"http://127.0.0.1:{h.server.port}/audio/{clip}.mp3"
+        assert h.audio.state("kitchen")["state"] == "loading"
+        async with aiohttp.ClientSession() as http:
+            async with http.get(extra["url"]) as r:
+                assert r.status == 200 and r.headers["Content-Type"] == "audio/mpeg" and await r.read() == MP3
+            second = await h.audio.async_play("kitchen", TTS_ID.replace("Dinner", "Pizza"))
+            await h.report("kitchen", id=clip, state="playing")
+            st = h.audio.state("kitchen")
+            assert (st["state"], st["title"], st["queued"]) == ("playing", "Dinner is ready", 1)
+            await h.report("kitchen", id="someone-else", state="ended")   # not ours: ignored
+            await h.report("office", id=clip, state="ended")
+            assert h.audio.state("kitchen")["state"] == "playing"
+            await h.report("kitchen", id=clip, state="ended")
+            assert h.audio.state("kitchen")["title"] == "Pizza is ready"
+            async with http.get(extra["url"]) as r:
+                assert r.status == 404                      # done: no longer served
+            await h.report("kitchen", id=second, state="error", error="decode failed")
+            st = h.audio.state("kitchen")
+            assert st["state"] is None and "decode failed" in st["error"]
+        await h.server.stop()
+
+    asyncio.run(run())
+
+
+def test_unplayable_audio_is_converted(monkeypatch):
+    h = Harness(monkeypatch, audio=("ogg", b"OggS" + b"\x00" * 100))
+    converted = []
+
+    async def to_mp3(data, ffmpeg=None):
+        converted.append(data[:4])
+        return MP3
+    monkeypatch.setattr(sp, "to_mp3", to_mp3)
+
+    async def run():
+        clip = await h.audio.async_play("kitchen", TTS_ID)
+        assert converted == [b"OggS"] and h.sent[0][2]["url"].endswith(f"/audio/{clip}.mp3")
+
+    asyncio.run(run())
+
+
+def test_too_long_or_empty_audio_is_refused(monkeypatch):
+    h = Harness(monkeypatch, audio=("mp3", b"\xff\xfb" * (sp.MAX_BYTES // 2 + 1)))
+
+    async def run():
+        with pytest.raises(ValueError, match="too long"):
+            await h.audio.async_play("kitchen", TTS_ID)
+        assert h.sent == [] and "too long" in h.audio.state("kitchen")["error"]
+        h.audio_out = ("mp3", b"")
+        with pytest.raises(ValueError, match="no audio"):
+            await h.audio.async_play("kitchen", TTS_ID)
+
+    asyncio.run(run())
+
+
+def test_stop_and_undelivered(monkeypatch):
+    h = Harness(monkeypatch)
+
+    async def run():
+        clip = await h.audio.async_play("kitchen", TTS_ID)
+        h.audio.note_undelivered("kitchen", clip)        # the panel never acknowledged it
+        st = h.audio.state("kitchen")
+        assert st["state"] is None and st["error"] == "The panel didn't respond"
+        clip = await h.audio.async_play("kitchen", TTS_ID)
+        assert h.audio.state("kitchen")["error"] is None
+        h.audio._check_started("kitchen", clip)          # acknowledged but never played
+        assert "didn't play" in h.audio.state("kitchen")["error"]
+        await h.audio.async_play("kitchen", TTS_ID)
+        await h.audio.async_stop("kitchen")
+        assert h.sent[-1] == ("kitchen", "stop_audio", {}) and h.audio.state("kitchen")["state"] is None
+
+    asyncio.run(run())
