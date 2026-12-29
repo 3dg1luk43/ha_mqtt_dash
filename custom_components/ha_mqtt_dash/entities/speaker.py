@@ -82,7 +82,7 @@ class PanelSpeaker(MediaPlayerEntity):
         except HomeAssistantError:
             raise
         except Exception as err:
-            raise HomeAssistantError(f"Can't play this on the panel: {err}") from err
+            raise HomeAssistantError(f"Can't play this on the panel: {str(err) or type(err).__name__}") from err
 
     async def async_media_stop(self) -> None:
         if self._audio:

@@ -158,3 +158,121 @@ def test_stop_and_undelivered(monkeypatch):
         assert h.sent[-1] == ("kitchen", "stop_audio", {}) and h.audio.state("kitchen")["state"] is None
 
     asyncio.run(run())
+
+
+def test_a_slow_conversion_is_killed(monkeypatch, tmp_path):
+    import os
+    import stat
+    pidfile = tmp_path / "pid"
+    fake = tmp_path / "ffmpeg"
+    fake.write_text(f"#!/bin/sh\necho $$ > {pidfile}\nexec sleep 30\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setattr(sp, "CONVERT_TIMEOUT", 0.5)
+
+    async def run():
+        with pytest.raises(ValueError, match="took too long"):
+            await sp.to_mp3(b"OggS" + b"\x00" * 100, str(fake))
+    asyncio.run(run())
+    with pytest.raises(ProcessLookupError):       # gone (killed and reaped), not left blocking on a pipe
+        os.kill(int(pidfile.read_text()), 0)
+
+
+def test_stop_or_unload_while_fetching_cancels_the_clip(monkeypatch):
+    h = Harness(monkeypatch)
+    import homeassistant.components.tts as tts
+    gate = {}
+
+    async def slow_tts(hass, media_id):          # a cloud engine taking its time
+        await gate["go"].wait()
+        return ("mp3", MP3)
+    monkeypatch.setattr(tts, "async_get_media_source_audio", slow_tts, raising=False)
+    started = []
+    ensure = h.bridge.video._ensure_server
+
+    async def ensure_server():
+        started.append(1)
+        return await ensure()
+    h.bridge.video._ensure_server = ensure_server
+
+    async def run():
+        gate["go"] = asyncio.Event()
+        play = asyncio.get_running_loop().create_task(h.audio.async_play("kitchen", TTS_ID))
+        await asyncio.sleep(0.01)
+        st = h.audio.state("kitchen")
+        assert (st["state"], st["title"]) == ("loading", "Dinner is ready")   # buffering meanwhile
+        await h.audio.async_stop("kitchen")
+        gate["go"].set()
+        assert await play is None
+        assert h.sent == [("kitchen", "stop_audio", {})] and h.audio.state("kitchen")["state"] is None
+
+        gate["go"] = asyncio.Event()
+        play = asyncio.get_running_loop().create_task(h.audio.async_play("kitchen", TTS_ID))
+        await asyncio.sleep(0.01)
+        await h.audio.async_unload()               # integration reloaded meanwhile
+        gate["go"].set()
+        assert await play is None and started == [] and len(h.sent) == 1
+
+    asyncio.run(run())
+
+
+def test_timers_scheduled_and_cancelled_on_unload(monkeypatch):
+    from custom_components.ha_mqtt_dash.delivery import TTL
+    h = Harness(monkeypatch)
+
+    h.audio.hass.loop.call_later.side_effect = lambda *a: MagicMock()   # a handle per timer
+
+    async def run():
+        clip = await h.audio.async_play("kitchen", TTS_ID)
+        calls = h.audio.hass.loop.call_later.call_args_list
+        assert [c.args[0] for c in calls] == [sp.KEEP_S, TTL["play_audio"] + sp.PLAY_TIMEOUT]
+        calls[1].args[1]()                         # the start check fires: acknowledged, never played
+        assert "didn't play" in h.audio.state("kitchen")["error"] and clip not in h.audio.clips.get("kitchen", {})
+        assert len(h.audio._timers) == 1           # the fired one is forgotten
+        handle = next(iter(h.audio._timers))
+        await h.audio.async_unload()
+        handle.cancel.assert_called_once_with()
+        assert h.audio._timers == set()
+
+    asyncio.run(run())
+
+
+def test_size_cap_for_files_and_urls(monkeypatch, tmp_path):
+    import aiohttp
+    from aiohttp import web
+    import homeassistant.components.media_source as ms
+    import homeassistant.components.media_player.browse_media as bm
+    import homeassistant.helpers.aiohttp_client as hc
+    monkeypatch.setattr(sp, "MAX_BYTES", 100_000)
+    big = tmp_path / "long.mp3"
+    big.write_bytes(MP3 * 2000)
+    with pytest.raises(ValueError, match="too long"):
+        sp._read_capped(str(big))
+
+    monkeypatch.setattr(ms, "is_media_source_id", lambda m: m.startswith("media-source://"), raising=False)
+    monkeypatch.setattr(bm, "async_process_play_media_url", lambda hass, url: url, raising=False)
+
+    async def run():
+        sent = []
+
+        async def body(request):
+            resp = web.StreamResponse()
+            await resp.prepare(request)
+            for _ in range(100):                    # 6.4 MB if nobody stopped reading
+                sent.append(1)
+                await resp.write(b"\xff\xfb" * 32768)
+            return resp
+        app = web.Application()
+        app.router.add_get("/long.mp3", body)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        port = _free_port()
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+        async with aiohttp.ClientSession() as http:
+            monkeypatch.setattr(hc, "async_get_clientsession", lambda hass: http, raising=False)
+            audio = sp.PanelAudio(MagicMock(), SimpleNamespace())
+            with pytest.raises(ValueError, match="too long"):
+                await audio._fetch(f"http://127.0.0.1:{port}/long.mp3", None)
+        await runner.cleanup()
+        assert len(sent) < 100                       # stopped at the cap, not read to the end
+
+    asyncio.run(run())

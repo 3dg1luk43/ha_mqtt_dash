@@ -14,6 +14,7 @@ order, pauses a playing video meanwhile, and reports
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import secrets
@@ -27,6 +28,7 @@ SIGNAL_AUDIO_UPDATED = "ha_mqtt_dash_audio_updated"
 MAX_BYTES = 8 * 1024 * 1024   # an announcement or a sound, not an album (held in memory)
 KEEP_S = 600                  # a clip is served (and counted as playing / waiting) this long at most
 PLAY_TIMEOUT = 60             # the panel has the request but doesn't say it plays: give up
+CONVERT_TIMEOUT = 60          # ffmpeg converting a clip
 
 # What the iPad plays (AVAudioPlayer, iOS 5): extension -> content type
 PLAYABLE = {"mp3": "audio/mpeg", "aac": "audio/aac", "m4a": "audio/mp4", "wav": "audio/wav",
@@ -74,16 +76,35 @@ def clip_title(media_id: str, title: Optional[str] = None) -> str:
     return text if len(text) <= 80 else text[:79] + "…"
 
 
+def capped(data):
+    """The clip, if the panel can take it (it's held in memory on both sides)."""
+    if len(data) > MAX_BYTES:
+        raise ValueError(f"too long for the panel's speaker (more than {MAX_BYTES // 1048576} MB)")
+    if not data:
+        raise ValueError("no audio")
+    return data
+
+
 async def to_mp3(data: bytes, ffmpeg: Optional[str] = None) -> bytes:
-    """Convert audio the iPad can't play (short clips only: it's all in memory)."""
+    """Convert audio the iPad can't play: mono 64 kbit/s (the iPad has one
+    speaker), at most KEEP_S long, all in memory."""
     proc = await asyncio.create_subprocess_exec(
         ffmpeg or shutil.which("ffmpeg") or "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
-        "-vn", "-f", "mp3", "-q:a", "4", "pipe:1",
+        "-vn", "-t", str(KEEP_S), "-ac", "1", "-b:a", "64k", "-f", "mp3", "pipe:1",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    out, err = await asyncio.wait_for(proc.communicate(data), 60)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(data), CONVERT_TIMEOUT)
+    except BaseException as exc:   # timed out or cancelled: don't leave ffmpeg behind
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+        if isinstance(exc, asyncio.TimeoutError):
+            raise ValueError("converting the audio for the panel took too long") from None
+        raise
     if proc.returncode != 0 or not out:
         raise ValueError(f"couldn't convert the audio for the panel: {err.decode(errors='replace').strip()[:200]}")
-    return out
+    return capped(out)
 
 
 class PanelAudio:
@@ -94,6 +115,7 @@ class PanelAudio:
         self.clips: Dict[str, Dict[str, Dict[str, Any]]] = {}   # device_id -> clip id -> clip
         self.error: Dict[str, str] = {}                          # device_id -> last error
         self._unsub = None
+        self._timers: set = set()
 
     async def async_setup(self) -> None:
         from homeassistant.components import mqtt  # type: ignore
@@ -104,6 +126,9 @@ class PanelAudio:
         if self._unsub:
             self._unsub()
             self._unsub = None
+        for handle in self._timers:
+            handle.cancel()
+        self._timers.clear()
         server = getattr(self.bridge.video, "server", None)
         if server:
             server.mounts.pop("audio", None)
@@ -127,32 +152,46 @@ class PanelAudio:
     # ── playing ──
 
     async def async_play(self, device_id: str, media_id: str, *, entity_id: Optional[str] = None,
-                         title: Optional[str] = None) -> str:
-        """Fetch the audio, then send it to the panel; returns the clip id."""
+                         title: Optional[str] = None) -> Optional[str]:
+        """Fetch the audio, then send it to the panel; returns the clip id (None:
+        stopped, or the integration unloaded, while the audio was fetched)."""
         self._prune()
+        # Listed (buffering) from the start, so a Stop meanwhile cancels it
+        clip_id = secrets.token_urlsafe(9)
+        clip = {"id": clip_id, "title": clip_title(media_id, title), "state": "loading", "data": None,
+                "ext": None, "created": time.monotonic()}
+        self.clips.setdefault(device_id, {})[clip_id] = clip
+        self.error.pop(device_id, None)
+        self._later(KEEP_S, self._expire, device_id, clip_id)
+        self._changed(device_id)
         try:
             data, ext = await self._fetch(media_id, entity_id)
             fmt = sniff(data) or (ext or "").lower().lstrip(".") or None
             if fmt not in PLAYABLE:
                 data, fmt = await to_mp3(data, self._ffmpeg()), "mp3"
-        except Exception as err:
-            self.error[device_id] = str(err) or type(err).__name__
+        except BaseException as err:
+            if (self.clips.get(device_id) or {}).pop(clip_id, None) is not None and not isinstance(err, asyncio.CancelledError):
+                self.error[device_id] = str(err) or type(err).__name__
             self._changed(device_id)
             raise
+        if clip_id not in (self.clips.get(device_id) or {}):
+            return None   # stopped (or unloaded) meanwhile
+        clip["data"], clip["ext"] = data, fmt
         server = await self.bridge.video._ensure_server()
         server.mounts["audio"] = self._serve
-        clip_id = secrets.token_urlsafe(9)
-        clip = {"id": clip_id, "title": clip_title(media_id, title), "state": "loading", "data": data,
-                "ext": fmt, "created": time.monotonic()}
-        self.clips.setdefault(device_id, {})[clip_id] = clip
-        self.error.pop(device_id, None)
-        self._changed(device_id)
         url = f"http://{await self.bridge.video._source_ip()}:{self.bridge.video.port}/audio/{clip_id}.{fmt}"
         await self.bridge.async_send_device_request(device_id, "play_audio", {"url": url, "id": clip_id, "title": clip["title"]})
         from .delivery import TTL
-        self.hass.loop.call_later(TTL["play_audio"] + PLAY_TIMEOUT, self._check_started, device_id, clip_id)
-        self.hass.loop.call_later(KEEP_S, self._expire, device_id, clip_id)
+        self._later(TTL["play_audio"] + PLAY_TIMEOUT, self._check_started, device_id, clip_id)
         return clip_id
+
+    def _later(self, delay: float, fn, *args) -> None:
+        """call_later that async_unload cancels."""
+        def fire() -> None:
+            self._timers.discard(handle)
+            fn(*args)
+        handle = self.hass.loop.call_later(delay, fire)
+        self._timers.add(handle)
 
     def _expire(self, device_id: str, clip_id: str) -> None:
         """Whatever the panel did or didn't report (a lost "ended"): the clip is over."""
@@ -175,7 +214,7 @@ class PanelAudio:
         if not clip or clip["state"] != "loading":
             return
         if any(c["state"] == "playing" for c in mine.values()):   # queued behind a long one: wait
-            self.hass.loop.call_later(PLAY_TIMEOUT, self._check_started, device_id, clip_id)
+            self._later(PLAY_TIMEOUT, self._check_started, device_id, clip_id)
             return
         # Acknowledged, never played (an app without a speaker?)
         self._fail(device_id, clip_id, "The panel didn't play it (does its app support announcements?)")
@@ -199,11 +238,7 @@ class PanelAudio:
     # ── fetching ──
 
     def _ffmpeg(self) -> Optional[str]:
-        try:
-            from homeassistant.components.ffmpeg import get_ffmpeg_manager  # type: ignore
-            return get_ffmpeg_manager(self.hass).binary
-        except Exception:
-            return None
+        return shutil.which("ffmpeg")   # like the video relay (HA's images ship it)
 
     async def _fetch(self, media_id: str, entity_id: Optional[str]) -> Tuple[bytes, Optional[str]]:
         from homeassistant.components import media_source  # type: ignore
@@ -212,7 +247,7 @@ class PanelAudio:
                 # Straight from the TTS engine (MP3 unless the call asks otherwise): no HTTP
                 from homeassistant.components import tts  # type: ignore
                 ext, data = await tts.async_get_media_source_audio(self.hass, media_id)
-                return self._capped(data), ext
+                return capped(data), ext
             play = await media_source.async_resolve_media(self.hass, media_id, entity_id)
             path = getattr(play, "path", None)
             if path:
@@ -229,17 +264,9 @@ class PanelAudio:
             async for chunk in r.content.iter_chunked(65536):
                 data += chunk
                 if len(data) > MAX_BYTES:
-                    self._capped(data)
+                    capped(data)
         name = url.split("?")[0].rsplit("/", 1)[-1]
-        return self._capped(bytes(data)), (name.rsplit(".", 1)[-1] if "." in name else None)
-
-    @staticmethod
-    def _capped(data):
-        if len(data) > MAX_BYTES:
-            raise ValueError(f"too long for the panel's speaker (more than {MAX_BYTES // 1048576} MB)")
-        if not data:
-            raise ValueError("no audio")
-        return data
+        return capped(bytes(data)), (name.rsplit(".", 1)[-1] if "." in name else None)
 
     # ── serving and the panel's reports ──
 
@@ -247,7 +274,7 @@ class PanelAudio:
         from aiohttp import web
         clip_id = request.match_info["path"].split(".", 1)[0]
         clip = next((m[clip_id] for m in self.clips.values() if clip_id in m), None)
-        if not clip:
+        if not clip or clip["data"] is None:
             raise web.HTTPNotFound()
         return web.Response(body=clip["data"], content_type=PLAYABLE[clip["ext"]], headers={"Cache-Control": "no-store"})
 
@@ -282,4 +309,4 @@ class PanelAudio:
 def _read_capped(path: str) -> bytes:
     with open(path, "rb") as f:
         data = f.read(MAX_BYTES + 1)
-    return PanelAudio._capped(data)
+    return capped(data)
