@@ -54,11 +54,18 @@ _TIMEOUT = aiohttp.ClientTimeout(total=20)
 # The long-poll stays open for minutes; a silent one is reopened
 _POLL_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=120)
 _TOKEN_REFRESH_S = 1123200  # 13 days, when YouTube doesn't say
-TROUBLE_AFTER = 3   # failed binds in a row before Home Assistant shows a repair issue
+# Home Assistant shows a repair issue once linking has failed this many times in
+# a row over at least this long (a short network outage doesn't raise one)
+TROUBLE_AFTER = 3
+TROUBLE_AFTER_S = 300
 
 
 class LoungeError(Exception):
     pass
+
+
+class ScreenRejected(LoungeError):
+    """YouTube has no lounge token for the screen: it doesn't know it (any more)."""
 
 
 # Query parameters that must not reach the log (the bind URL carries them)
@@ -75,10 +82,11 @@ def safe_error(err: BaseException) -> str:
 
 
 def _rejected(err: BaseException) -> bool:
-    """YouTube refused the screen (as opposed to a network problem)."""
+    """YouTube refused the screen itself, as opposed to a network problem, a
+    server error, a rate limit (429) or an answer we didn't understand."""
     if isinstance(err, aiohttp.ClientResponseError):
-        return 400 <= err.status < 500
-    return isinstance(err, LoungeError)
+        return err.status in (401, 403, 404)
+    return isinstance(err, ScreenRejected)
 
 
 def parse_screen(body: str) -> Tuple[str, str]:
@@ -237,8 +245,9 @@ class BindParams:
 
 
 def bind_url(query: Dict[str, Any]) -> URL:
-    """Every value percent-encoded, "+", "/" and "=" too (the secret is base64)."""
-    return URL(f"{URL_BIND}?{urlencode(query, quote_via=lambda v, *_: quote(v, safe=''))}", encoded=True)
+    """Every value percent-encoded, "+", "/" and "=" too (the secret is base64):
+    urlencode hands quote safe=""."""
+    return URL(f"{URL_BIND}?{urlencode(query, quote_via=quote)}", encoded=True)
 
 
 # ── Lounge session ──────────────────────────────────────────────────────────
@@ -247,8 +256,9 @@ class LoungeSession:
     """A screen's link to YouTube: screen id + secret → lounge token → bind
     session, then the long-poll, renewed on expiry. Incoming messages go to
     ``on_messages(messages, initial)``; ``on_ids()`` fires once a bind with the
-    ids worked (store them); ``on_trouble(error)`` after ``TROUBLE_AFTER``
-    failed binds in a row, ``on_trouble(None)`` once one works again."""
+    ids worked (store them); ``on_trouble(error)`` once linking has failed
+    ``TROUBLE_AFTER`` times in a row over ``TROUBLE_AFTER_S`` (again when the
+    error changes), ``on_trouble(None)`` once the long-poll is open again."""
 
     def __init__(self, params: BindParams, *, http: Optional[aiohttp.ClientSession] = None,
                  screen_id: Optional[str] = None, screen_secret: Optional[str] = None,
@@ -267,7 +277,8 @@ class LoungeSession:
         self.on_ids = on_ids
         self.on_trouble = on_trouble
         self.failures = 0                   # failed sessions in a row
-        self._trouble = False               # on_trouble(error) was called
+        self._failing_since: Optional[float] = None   # monotonic time of the first of them
+        self._trouble: Optional[str] = None  # the error on_trouble last reported
         self._last_error: Optional[str] = None   # logged at WARNING already
         self.ready = False
         self.ofs = 0
@@ -304,7 +315,7 @@ class LoungeSession:
             r.raise_for_status()
             screens = (await r.json(content_type=None) or {}).get("screens") or []
         if not screens or not screens[0].get("loungeToken"):
-            raise LoungeError("no lounge token")
+            raise ScreenRejected("no lounge token")
         return screens[0]
 
     async def begin(self) -> None:
@@ -349,8 +360,7 @@ class LoungeSession:
             started = time.monotonic()
             try:
                 await self.begin()
-                self._bound()
-                await self._listen()
+                await self._listen()   # linked (_bound) once the long-poll opens
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # network, YouTube API changes
@@ -365,24 +375,28 @@ class LoungeSession:
             delay = min(delay * 2, 300)
 
     def _bound(self) -> None:
-        self.failures = 0
-        if self._trouble:
-            self._trouble = False
+        self.failures, self._failing_since = 0, None
+        if self._trouble is not None:
+            self._trouble = None
+            self._last_error = None   # a relapse is news again
             _LOGGER.info("youtube cast (%s): linked to YouTube again", self.params.name)
             self._call_trouble(None)
 
     def _failed(self, err: BaseException, delay: int, ran_long: bool) -> None:
         """Log a failure once (the same error again only at debug level) and
-        report it after TROUBLE_AFTER in a row."""
+        report it once linking has failed TROUBLE_AFTER times over TROUBLE_AFTER_S."""
         text = safe_error(err)
         if ran_long:   # the session worked for a while: a failure is news again
             self._last_error = None
         level = logging.DEBUG if text == self._last_error else logging.WARNING
         _LOGGER.log(level, "youtube cast (%s): lounge session failed (%s), retrying in %ss", self.params.name, text, delay)
         self._last_error = text
+        now = time.monotonic()
+        if self._failing_since is None:
+            self._failing_since = now
         self.failures += 1
-        if self.failures >= TROUBLE_AFTER and not self._trouble:
-            self._trouble = True
+        if self.failures >= TROUBLE_AFTER and now - self._failing_since >= TROUBLE_AFTER_S and text != self._trouble:
+            self._trouble = text
             self._call_trouble(text)
 
     def _call_trouble(self, error: Optional[str]) -> None:
@@ -393,15 +407,18 @@ class LoungeSession:
                 _LOGGER.exception("youtube cast (%s): reporting the link state failed", self.params.name)
 
     async def _listen(self) -> None:
-        failures = 0
+        failures, opened = 0, False
         while not self._restart and time.monotonic() < self.refresh_at:
             try:
                 async with self._session().get(bind_url(self.params.query("rpc")), timeout=_POLL_TIMEOUT) as r:
                     if r.status in (400, 404, 410):   # unknown / expired SID
+                        if not opened:   # refused right after the bind: not linked at all
+                            raise LoungeError(f"long-poll refused (HTTP {r.status})")
                         _LOGGER.debug("youtube cast (%s): session ended (HTTP %s)", self.params.name, r.status)
                         return
                     r.raise_for_status()
-                    self._poll, failures = r, 0
+                    self._poll, failures, opened = r, 0, True
+                    self._bound()
                     reader = ChunkReader()
                     async for data in r.content.iter_any():
                         msgs = [m for m in reader.feed(data) if m.name != "noop"]

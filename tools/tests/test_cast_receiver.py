@@ -114,6 +114,10 @@ class FakeYouTube:
         self.generated = 0
         self.refuse = set()          # screen ids whose bind gets 403
         self.refuse_all = False
+        self.bind_status = None      # status every bind init gets instead (429, 503…)
+        self.init_body = INIT_BODY
+        self.poll_status = 200       # the long-poll's answer
+        self.release = asyncio.Event()   # ends an open long-poll
         self.binds = []              # query of every bind init
 
     async def start(self, monkeypatch):
@@ -122,6 +126,7 @@ class FakeYouTube:
         app.router.add_get("/pairing/generate_screen_id", self._generate)
         app.router.add_post("/pairing/get_lounge_token_batch", self._token)
         app.router.add_post("/bc/bind", self._bind)
+        app.router.add_get("/bc/bind", self._poll)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         port = _free_port()
@@ -149,10 +154,25 @@ class FakeYouTube:
         from aiohttp import web
         q = request.query
         self.binds.append(dict(q))
+        if self.bind_status:
+            return web.Response(status=self.bind_status)
         if self.refuse_all or q.get("screenId") in self.refuse or self.screens.get(q.get("screenId")) != q.get("screenIdSecret") \
                 or q.get("enforce_screen_id_secret_validation") != "true":
             return web.Response(status=403, reason="Invalid or missing screen id secret.")
-        return web.Response(body=INIT_BODY)
+        return web.Response(body=self.init_body)
+
+    async def _poll(self, request):
+        from aiohttp import web
+        if self.poll_status != 200:
+            return web.Response(status=self.poll_status)
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        await resp.write(b'16\n[[4,["noop"]]\n]\n')
+        try:
+            await asyncio.wait_for(self.release.wait(), 5)
+        except asyncio.TimeoutError:
+            pass
+        return resp
 
 
 def _session(**kw):
@@ -228,6 +248,79 @@ def test_rejected_screen_is_replaced_once(monkeypatch):
     asyncio.run(run())
 
 
+def test_transient_errors_keep_a_proven_screen(monkeypatch):
+    import aiohttp
+
+    async def run():
+        yt = FakeYouTube()
+        await yt.start(monkeypatch)
+        yt.screens["kept" * 16] = "kept+secret="
+        for status in (429, 500, 503):                   # rate limit, YouTube down: not a refusal
+            yt.bind_status = status
+            lounge, saved = _session(screen_id="kept" * 16, screen_secret="kept+secret=")
+            try:
+                await lounge.begin()
+                raise AssertionError("bind should fail")
+            except aiohttp.ClientResponseError as err:
+                assert err.status == status
+            assert yt.generated == 0 and lounge.screen_id == "kept" * 16 and saved == []
+            await lounge.close()
+        yt.bind_status = None
+        yt.init_body = b'5\n[[0,["noop"]]\n]\n'      # bound without a session id: a protocol surprise
+        lounge, saved = _session(screen_id="kept" * 16, screen_secret="kept+secret=")
+        try:
+            await lounge.begin()
+            raise AssertionError("bind should fail")
+        except cr.LoungeError:
+            pass
+        assert yt.generated == 0 and lounge.screen_id == "kept" * 16 and saved == []
+        await lounge.close()
+        await yt.runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_linked_only_once_the_long_poll_opens(monkeypatch, caplog):
+    import logging
+
+    async def run():
+        yt = FakeYouTube()
+        await yt.start(monkeypatch)
+        trouble = []
+        lounge, _ = _session(on_trouble=trouble.append)
+        yt.poll_status = 404                             # bind works, the long-poll is refused: a failure
+        task = asyncio.get_running_loop().create_task(lounge.run())
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if lounge.failures:
+                break
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert lounge.failures == 1
+
+        yt.poll_status = 200                             # the long-poll opens: linked, the issue goes
+        lounge._trouble = "long-poll refused (HTTP 404)"
+        await lounge.begin()
+        listen = asyncio.get_running_loop().create_task(lounge._listen())
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if lounge._poll is not None:
+                break
+        assert lounge.failures == 0 and trouble == [None]
+        lounge.restart()
+        yt.release.set()
+        await listen
+        await lounge.close()
+        await yt.runner.cleanup()
+
+    caplog.set_level(logging.DEBUG, logger=cr.__name__)
+    asyncio.run(run())
+    assert [r for r in caplog.records if "long-poll refused (HTTP 404)" in r.getMessage()]
+
+
 def test_failures_logged_once_without_tokens_and_reported(monkeypatch, caplog):
     import logging
 
@@ -258,20 +351,28 @@ def test_failures_logged_once_without_tokens_and_reported(monkeypatch, caplog):
     assert "HTTP 403 Invalid or missing screen id secret." in rec.getMessage()
     assert not [r for r in caplog.records if "loungeIdToken" in r.getMessage() or "-tok" in r.getMessage()]
 
-    # The same error again: debug only; a repair issue after TROUBLE_AFTER, gone once a bind works
+    # The same error again: debug only. A repair issue once failures went on for
+    # TROUBLE_AFTER_S (not for a short outage), updated when the error changes,
+    # gone once linked; a relapse is logged as news again.
     caplog.clear()
     trouble = []
     lounge, _ = _session(on_trouble=trouble.append)
     for _ in range(cr.TROUBLE_AFTER + 1):
         lounge._failed(cr.LoungeError("no lounge token"), 5, False)
     assert [r.levelno for r in caplog.records] == [logging.WARNING] + [logging.DEBUG] * cr.TROUBLE_AFTER
+    assert trouble == []
+    lounge._failing_since -= cr.TROUBLE_AFTER_S
+    lounge._failed(cr.LoungeError("no lounge token"), 5, False)
+    lounge._failed(cr.LoungeError("no lounge token"), 5, False)
     assert trouble == ["no lounge token"]
     lounge._failed(cr.LoungeError("other"), 5, False)
-    assert caplog.records[-1].levelno == logging.WARNING and trouble == ["no lounge token"]
+    assert caplog.records[-1].levelno == logging.WARNING and trouble == ["no lounge token", "other"]
     lounge._bound()
-    assert trouble == ["no lounge token", None] and lounge.failures == 0
+    assert trouble == ["no lounge token", "other", None] and lounge.failures == 0
     lounge._bound()
-    assert trouble == ["no lounge token", None]
+    assert trouble == ["no lounge token", "other", None]
+    lounge._failed(cr.LoungeError("other"), 5, False)
+    assert caplog.records[-1].levelno == logging.WARNING
 
 
 # ── SSDP ──
@@ -571,8 +672,13 @@ def test_receivers_follow_the_option_and_the_panels(monkeypatch):
         _storage_helper=SimpleNamespace(get_cast=lambda did: dict(stored.get(did, {}))),
     )
 
+    from homeassistant.helpers import issue_registry as ir
+    ir.async_create_issue.reset_mock()
+    ir.async_delete_issue.reset_mock()
+    hass = MagicMock()
+
     async def run():
-        cast = cr.PanelCast(MagicMock(), bridge)
+        cast = cr.PanelCast(hass, bridge)
         await cast.async_sync()                           # on by default
         assert sorted(cast.receivers) == ["kitchen", "office"]
         k = cast.receivers["kitchen"]
@@ -582,11 +688,18 @@ def test_receivers_follow_the_option_and_the_panels(monkeypatch):
         assert k.location == "http://192.168.0.247:8765/dial/kitchen/ssdp/device-desc.xml" and k.name == "Kitchen iPad"
         assert server.mounts["dial"] == cast._dial and cast.ssdp.running and cast.ssdp.iface == "192.168.0.247"
         assert {t.uuid for t in cast._targets()} == {"u-1", "u-2"}
+        k.lounge.on_trouble("HTTP 403 Forbidden")       # a repair issue per panel
+        ir.async_create_issue.assert_called_once_with(
+            hass, "ha_mqtt_dash", "youtube_cast_kitchen", is_fixable=False, is_persistent=False,
+            severity=ir.IssueSeverity.WARNING, translation_key="youtube_cast_failed",
+            translation_placeholders={"panel": "Kitchen iPad", "error": "HTTP 403 Forbidden"})
         bridge.cfg["devices"] = [{"device_id": "kitchen"}]
         await cast.async_sync()
         assert list(cast.receivers) == ["kitchen"] and cast.receivers["kitchen"] is k
+        ir.async_delete_issue.assert_called_with(hass, "ha_mqtt_dash", "youtube_cast_office")   # panel gone: its issue too
         bridge.entry.options = {"yt_cast": False}
         await cast.async_sync()
         assert cast.receivers == {} and "dial" not in server.mounts and cast.ssdp is None
+        ir.async_delete_issue.assert_called_with(hass, "ha_mqtt_dash", "youtube_cast_kitchen")
 
     asyncio.run(run())
