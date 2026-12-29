@@ -7,6 +7,8 @@ All notable changes to iPad MQTT Dashboard (integration, editor and the iPad app
 ## 0.6.2 - Unreleased
 
 ### Home Assistant Integration
+- **Fixed: casting from the YouTube app stopped working** (since mid-December 2026 the panels no longer showed up under Cast, and HA logged "lounge session failed … Invalid or missing screen id secret" every 5 minutes). YouTube now requires a secret with each TV's screen id; the receiver gets one, keeps it and sends it on every request. Phones see each panel as a new TV once: cast to it again from the app. A panel whose stored screen YouTube rejects gets a new one once before backing off.
+- YouTube cast errors are logged once instead of every retry, no longer write YouTube's session tokens into the log, and after three failed attempts in a row show a repair issue that clears itself once casting works again.
 - **Fixed: battery care flicking the screen on and off and letting the panel run flat.** It now detects a battery that falls while the panel says it is charging (screen drawing more than the charger gives) and re-plugs it like one that isn't charging. It no longer re-plugs right after switching the charger on, and doesn't power-cycle the plug for a reading before the battery can have reached a level (it did every 30 min from 0 %).
 
 ## 0.6.1 - 2026-11-01

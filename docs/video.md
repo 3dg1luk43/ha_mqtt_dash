@@ -51,5 +51,5 @@ Home Assistant does this itself (a port of the receiver side of [yt-cast-receive
 - Pairing survives restarts: the panel stays in the app's list of linked TVs.
 - A phone that just drops (app closed, Wi-Fi lost) leaves the video playing; **Disconnect** in the app stops it.
 - YouTube Music casting and "up next" autoplay aren't offered.
-- It re-implements YouTube's TV protocol; a change on YouTube's side can break it.
+- It re-implements YouTube's TV protocol; a change on YouTube's side can break it. When a panel can't link to YouTube three times in a row, Home Assistant shows a repair issue (**Settings** → **Repairs**) that clears itself once casting works again.
 - The panel's volume is the iPad's own; the sender's volume slider has no effect.

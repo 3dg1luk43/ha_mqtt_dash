@@ -170,5 +170,11 @@
         }
       }
     }
+  },
+  "issues": {
+    "youtube_cast_failed": {
+      "title": "{panel} can't link to YouTube",
+      "description": "Casting from the YouTube app to {panel} doesn't work: its receiver can't link to YouTube ({error}). Home Assistant keeps retrying every few minutes, and this message goes away once it links again. If it stays, check that Home Assistant can reach youtube.com and look for an update of iPad MQTT Dashboard (YouTube changes its cast protocol now and then), or turn off \"Allow casting from the YouTube app\" in the integration's options."
+    }
   }
 }
