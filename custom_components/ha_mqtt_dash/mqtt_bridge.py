@@ -1710,10 +1710,15 @@ class MqttBridge:
         elif key == "keep_awake":
             is_on = payload.strip().lower() in ("on", "true", "1")
             st["keep_awake"] = is_on
-            # Update storage and notify HA entities without publishing back (avoid loop)
             try:
+                prev = self._storage_helper.get_device_settings(device_id).get("keep_awake")
                 cur = await self._storage_helper.update_device_settings(device_id, {"keep_awake": is_on})
                 async_dispatcher_send(self.hass, SIGNAL_DEVICE_SETTINGS_UPDATED, device_id, dict(cur))
+                if not getattr(msg, "retain", False) and prev is not None and bool(prev) != is_on:
+                    # Switched on the panel itself: the retained settings still hold the
+                    # old value, which the panel would apply again on its next reconnect.
+                    # Drop it from them rather than echo it (quick taps could ping-pong).
+                    await self._publish_settings(device_id, cur, drop=("keep_awake",))
             except Exception:
                 _LOGGER.debug("keep_awake telemetry: storage update failed", exc_info=True)
         # expose to HA entities
@@ -2039,10 +2044,12 @@ class MqttBridge:
         await self._publish_settings(device_id, cur)
         async_dispatcher_send(self.hass, SIGNAL_DEVICE_SETTINGS_UPDATED, device_id, dict(cur))
 
-    async def _publish_settings(self, device_id: str, settings: Dict[str, Any]) -> None:
-        """Retained, so a reconnecting panel gets all of them, not just the last change."""
-        payload = json.dumps({k: v for k, v in (settings or {}).items() if k in SETTINGS_KEYS}, separators=(",", ":"))
-        if payload == "{}":
+    async def _publish_settings(self, device_id: str, settings: Dict[str, Any], drop: tuple = ()) -> None:
+        """Retained, so a reconnecting panel gets all of them, not just the last change.
+        Keys in drop are left out (and replace what was retained, even if none remain)."""
+        payload = json.dumps({k: v for k, v in (settings or {}).items() if k in SETTINGS_KEYS and k not in drop},
+                             separators=(",", ":"))
+        if payload == "{}" and not drop:
             return
         await mqtt.async_publish(self.hass, f"{FIXED_DEVICE_BASE}/{device_id}/settings", payload, qos=0, retain=True)
 

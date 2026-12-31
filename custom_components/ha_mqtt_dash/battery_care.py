@@ -411,9 +411,12 @@ class BatteryCare:
         in_grace = (now - self._started) < STARTUP_GRACE
         pend = self._pending.get(device_id) or {}
         restore = self._restore.pop(device_id, None)
-        if battery is not None and not stale:
+        if battery is not None and not stale and tel.get("charging") is not False:
+            # Charged since the last re-plug: it worked. Not while the panel says it isn't
+            # charging: connecting power lifts the reading 5-10 % for a few minutes even
+            # on a panel that refuses the charger, which reset the tries on every re-plug.
             level = self._replug_level.get(device_id)
-            if level is not None and battery > level:   # charged since the last re-plug: it worked
+            if level is not None and battery > level:
                 self._replug_tries.pop(device_id, None)
                 self._replug_level.pop(device_id, None)
 
@@ -469,7 +472,7 @@ class BatteryCare:
         if (charger_on and settled and battery is not None and not stale and not pend
                 and device_id not in self._replugging):
             high = self._charge_high.get(device_id)
-            if high is not None and battery > high:
+            if high is not None and battery > high and tel.get("charging") is not False:
                 self._replug_tries.pop(device_id, None)   # gaining: the charger works
             high = self._charge_high[device_id] = battery if high is None else max(high, battery)
             problem = None

@@ -69,7 +69,7 @@ The integration uses this to update the `sensor.<device_id>_battery` entity.
 
 ### Device settings (HA → iPad)
 
-Published retained to `mqttdash/dev/<device_id>/settings` whenever one of the panel's setting entities changes, always with all of them (so a reconnecting panel gets the full set). The app applies whichever fields are present:
+Published retained to `mqttdash/dev/<device_id>/settings` whenever one of the panel's setting entities changes, always with all of them (so a reconnecting panel gets the full set). When Keep awake is switched on the panel itself (`telemetry/keep_awake`), HA republishes them without `keep_awake`, so a reconnect doesn't bring back the old value; the next hello or settings change puts it back. The app applies whichever fields are present:
 
 ```json
 {

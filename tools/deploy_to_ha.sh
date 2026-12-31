@@ -53,6 +53,9 @@ done
 
 [[ -d "$SRC_DIR" ]] || { echo "ERROR: source not found: $SRC_DIR" >&2; exit 1; }
 [[ -d "$HA_CONFIG/custom_components" ]] || { echo "ERROR: $HA_CONFIG/custom_components not found (is the SMB share mounted?)" >&2; exit 1; }
+# A failed SMB mount leaves the bare mount point behind, which may still hold an
+# old custom_components: syncing there "works" and HA never sees it.
+[[ -f "$HA_CONFIG/configuration.yaml" ]] || { echo "ERROR: $HA_CONFIG has no configuration.yaml: not HA's config (is the SMB share mounted?)" >&2; exit 1; }
 
 TS=$(date +"%Y%m%d_%H%M%S")
 echo "Deploy $COMPONENT"
@@ -132,3 +135,9 @@ print(",".join(e["state"] + (":" + e["reason"] if e.get("reason") else "") for e
 done
 echo "Home Assistant is back; $COMPONENT entry: $state"
 [[ "$state" == loaded* ]] || exit 1
+# The entry being loaded doesn't prove HA runs what was synced: compare versions.
+want=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$SRC_DIR/manifest.json")
+entry_id=$(api "$HA_URL/api/config/config_entries/entry?domain=$COMPONENT" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["entry_id"])')
+running=$(api "$HA_URL/api/diagnostics/config_entry/$entry_id" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("integration_manifest", {}).get("version", "?"))' || echo "?")
+[[ "$running" == "$want" ]] || { echo "ERROR: Home Assistant runs $COMPONENT $running, not the deployed $want" >&2; exit 1; }
+echo "running version: $running"

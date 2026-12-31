@@ -232,6 +232,25 @@ def test_replugging_gives_up_and_a_gaining_panel_resets_it():
     assert "kitchen" not in care._replug_tries
 
 
+def test_the_lift_after_power_on_does_not_reset_the_replug_tries():
+    # Dead panel on a charger it refuses: each re-plug boots it and it reads
+    # 5 % (or 10) for a few minutes, still "not charging", then 0 again. That
+    # re-plugged it every hour forever; now it gives up after REPLUG_TRIES.
+    bc, care, bridge, charger = _care()
+    charger["calls"] = []
+    _not_charging(bc, care, bridge, battery=0)
+    _run_tasks(care)
+    for _ in range(bc.REPLUG_TRIES + 2):
+        care._last_replug["kitchen"] -= bc.REPLUG_EVERY
+        _report(care, bridge, 5)                   # just after power on
+        _settle(bc, care)
+        _report(care, bridge, 5)
+        _report(care, bridge, 0)
+        _run_tasks(care)
+    assert charger["calls"].count("turn_off") == bc.REPLUG_TRIES
+    assert "10 W" in care.status("kitchen")["warning"]
+
+
 def test_a_panel_read_only_through_charger_wakes_resets_its_replug_tries():
     # Each reading follows a charger wake, which restarts the settle time: a
     # higher reading than at the re-plug still shows the charger works.

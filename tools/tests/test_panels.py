@@ -60,6 +60,39 @@ def test_settings_change_publishes_all_settings():
     assert payload == {"keep_awake": False, "orientation": "landscape", "screensaver_timeout": 30, "brightness": 1.0}
 
 
+def _keep_awake_from_panel(bridge, value, retain=False):
+    msg = MagicMock(topic="mqttdash/dev/kitchen/telemetry/keep_awake", payload=value, retain=retain)
+    asyncio.run(bridge._on_device_telemetry(msg))
+
+
+def test_keep_awake_switched_on_the_panel_leaves_the_retained_settings():
+    # HA last published keep_awake on; the panel switches it off itself. A
+    # reconnect replays the retained settings, so they must not say "on" anymore.
+    mb, bridge, *_ = make_bridge()
+    mb.mqtt.async_publish = AsyncMock()
+    bridge._storage_helper = _Store({"keep_awake": True, "brightness": 1.0})
+    _keep_awake_from_panel(bridge, "off")
+    assert json.loads(_published(mb)["mqttdash/dev/kitchen/settings"]) == {"brightness": 1.0}
+    assert bridge._storage_helper.settings["kitchen"]["keep_awake"] is False
+
+
+def test_keep_awake_echo_or_retained_replay_publishes_nothing():
+    mb, bridge, *_ = make_bridge()
+    mb.mqtt.async_publish = AsyncMock()
+    bridge._storage_helper = _Store({"keep_awake": True})
+    _keep_awake_from_panel(bridge, "on")                 # echo of HA's own setting
+    _keep_awake_from_panel(bridge, "off", retain=True)   # replay when HA subscribes
+    assert "mqttdash/dev/kitchen/settings" not in _published(mb)
+
+
+def test_keep_awake_alone_clears_the_retained_value():
+    mb, bridge, *_ = make_bridge()
+    mb.mqtt.async_publish = AsyncMock()
+    bridge._storage_helper = _Store({"keep_awake": False})
+    _keep_awake_from_panel(bridge, "on")
+    assert _published(mb)["mqttdash/dev/kitchen/settings"] == "{}"
+
+
 def test_hello_registers_a_new_panel_on_a_fresh_entry():
     mb, bridge, hass, _ = make_bridge(profiles={})
     bridge.entry.options, bridge.entry.data = {}, {"devices": [], "profiles": {}}
