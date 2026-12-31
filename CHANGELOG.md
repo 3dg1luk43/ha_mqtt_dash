@@ -4,7 +4,9 @@ All notable changes to iPad MQTT Dashboard (integration, editor and the iPad app
 
 ---
 
-## 0.6.2.1 - Unreleased
+## 0.6.2.1 - 2026-12-31
+
+Hotfix: a panel whose charger can't keep up with the screen no longer runs flat over and over.
 
 ### Home Assistant Integration
 - **Fixed: Keep awake switched off on the panel turned itself back on**, after every reconnect (a re-plug, a reboot), so a panel that can't charge with the screen on ran flat again and again. HA saved the change but still sent the panel the old setting whenever it connected.
